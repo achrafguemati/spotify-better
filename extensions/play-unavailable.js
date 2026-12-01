@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.7.0";
+  const VERSION = "1.7.1";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -1023,6 +1023,9 @@
     if (fiber && typeof fiber.index === "number") row.dataset.puIndex = String(fiber.index);
 
     if (playBtn) {
+      playBtn.disabled = false;
+      playBtn.removeAttribute("disabled");
+      playBtn.removeAttribute("aria-disabled");
       const songTitle = metadataCache.get(uri)?.name || "track";
       playBtn.setAttribute("title", `Play ${songTitle}`);
     }
@@ -1246,31 +1249,43 @@
         }
       }
 
-      // 2. Sync upcoming unavailable songs in "Next from: ..." / "Next up"
-      queueRoot.querySelectorAll(".pu-queue-next-item").forEach((el) => el.remove());
-
+      // 2. Sync upcoming unavailable songs in "Next from: ..." / "Next up" without tearing down unchanged DOM nodes
       const nextUl = findListAfterHeading(queueRoot, /^next\b/i);
-      if (!nextUl) return;
+      if (!nextUl) {
+        queueRoot.querySelectorAll(".pu-queue-next-item").forEach((el) => el.remove());
+        return;
+      }
 
       const qState = getActiveQueueState();
-      if (!qState?.contextUri) return;
+      if (!qState?.contextUri) {
+        queueRoot.querySelectorAll(".pu-queue-next-item").forEach((el) => el.remove());
+        return;
+      }
       const ctx = contextTrackCache.get(qState.contextUri);
       if (!ctx?.items?.length) {
+        queueRoot.querySelectorAll(".pu-queue-next-item").forEach((el) => el.remove());
         preloadContext(qState.contextUri);
         return;
       }
 
       const curPos = resolveCurrentPosition(ctx.items, qState.uri, qState.index);
-      if (curPos < 0) return;
+      if (curPos < 0) {
+        queueRoot.querySelectorAll(".pu-queue-next-item").forEach((el) => el.remove());
+        return;
+      }
 
       const upcoming = ctx.items.slice(curPos + 1, curPos + 30);
       const nativeNextLis = Array.from(
         nextUl.querySelectorAll("li:not(.pu-queue-next-item):not(.pu-queue-nowplaying)")
       );
-      if (!nativeNextLis.length) return;
+      if (!nativeNextLis.length) {
+        queueRoot.querySelectorAll(".pu-queue-next-item").forEach((el) => el.remove());
+        return;
+      }
 
       let nativeCursor = 0;
       const pendingUnavailable = [];
+      const desiredOps = [];
 
       for (const item of upcoming) {
         if (item.isPlayable === false) {
@@ -1293,9 +1308,7 @@
           const container = anchorLi.parentElement;
           if (container) {
             for (const unavail of pendingUnavailable) {
-              const itemEl = createQueueRowElement(unavail, false);
-              itemEl.dataset.puContext = qState.contextUri;
-              container.insertBefore(itemEl, anchorLi);
+              desiredOps.push({ item: unavail, parent: container, beforeEl: anchorLi });
             }
           }
           pendingUnavailable.length = 0;
@@ -1306,10 +1319,46 @@
       if (pendingUnavailable.length && nativeCursor === nativeNextLis.length) {
         const lastParent = nativeNextLis[nativeNextLis.length - 1]?.parentElement || nextUl;
         for (const unavail of pendingUnavailable) {
-          const itemEl = createQueueRowElement(unavail, false);
-          itemEl.dataset.puContext = qState.contextUri;
-          lastParent.appendChild(itemEl);
+          desiredOps.push({ item: unavail, parent: lastParent, beforeEl: null });
         }
+      }
+
+      const existingNext = Array.from(queueRoot.querySelectorAll(".pu-queue-next-item"));
+      const matchesExisting =
+        existingNext.length === desiredOps.length &&
+        desiredOps.every((op, i) => {
+          const el = existingNext[i];
+          if (!el || !el.isConnected) return false;
+          if (el.dataset.puUri !== op.item.uri) return false;
+          if (el.dataset.puContext !== qState.contextUri) return false;
+          const idxStr = typeof op.item.index === "number" ? String(op.item.index) : "";
+          if ((el.dataset.puIndex || "") !== idxStr) return false;
+          if (el.parentElement !== op.parent) return false;
+          if (op.beforeEl) {
+            return Boolean(el.compareDocumentPosition(op.beforeEl) & Node.DOCUMENT_POSITION_FOLLOWING);
+          }
+          return true;
+        });
+
+      if (matchesExisting) return;
+
+      existingNext.forEach((el) => el.remove());
+      for (const op of desiredOps) {
+        metadataCache.set(op.item.uri, {
+          ...(metadataCache.get(op.item.uri) || {}),
+          uri: op.item.uri,
+          name: op.item.name,
+          artists: op.item.artists,
+          artistObjects: op.item.artistObjects,
+          albumUri: op.item.albumUri,
+          durationMs: op.item.durationMs,
+          cover: op.item.cover,
+          playable: false,
+        });
+        const itemEl = createQueueRowElement(op.item, false);
+        itemEl.dataset.puContext = qState.contextUri;
+        if (op.beforeEl) op.parent.insertBefore(itemEl, op.beforeEl);
+        else op.parent.appendChild(itemEl);
       }
     } catch {} finally {
       setTimeout(() => {
@@ -2548,7 +2597,15 @@
       }, 90);
     };
 
-    const observer = new MutationObserver(scheduleScan);
+    const observer = new MutationObserver((mutations) => {
+      if (isMutatingDom || scanTimer) return;
+      const relevant = mutations.some((m) => {
+        const t = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
+        if (!t) return true;
+        return !t.closest?.(".pu-mirror-pos, .pu-mirror-dur, .pu-mirror-bar, .pu-yt-host, .pu-mirror-play");
+      });
+      if (relevant) scheduleScan();
+    });
     observer.observe(document.body, {
       childList: true,
       subtree: true,
