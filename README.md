@@ -101,14 +101,9 @@ Exit `0` means healthy, `10` means it would repair on next launch.
 
 ### Open in YouTube
 
-[`extensions/open-in-youtube.js`](extensions/open-in-youtube.js) (also published separately at [achrafguemati/open-in-youtube](https://github.com/achrafguemati/open-in-youtube)) adds two items to the track right-click menu:
+[`extensions/open-in-youtube.js`](extensions/open-in-youtube.js) (also published separately at [achrafguemati/open-in-youtube](https://github.com/achrafguemati/open-in-youtube)) adds **Open in YouTube** to the track right-click menu and opens the best-matching official music video directly on YouTube (`youtube.com/watch?v=...`).
 
-- **Open in YouTube**
-- **Open in YouTube Music**
-
-It opens a plain YouTube search for "artist + title" in your browser. No API key, no quota, no account. One metadata read per click, and up to 8 tracks at once.
-
-This is deliberately different from key-based extensions: those look up a real video ID through the YouTube Data API (100 quota units per search, ~100 clicks/day). A search URL needs nothing and never hits a quota — slightly less precise, but it always works.
+No API key, no quota, no account. It scores candidates using official/verified artist signals, view counts, and track duration (with automatic session caching and YouTube search fallback), and works on up to 8 selected tracks at once.
 
 Install from **Spicetify Marketplace** (recommended so it appears under **Installed**):
 
