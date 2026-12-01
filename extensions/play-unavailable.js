@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.5.0";
+  const VERSION = "1.6.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
   const SEARCH_DEFS = ["searchDesktop", "searchModalResults", "searchTracks"];
@@ -79,6 +79,8 @@
   // Subtle rounded play-bridge icon indicating unavailable on Spotify & unlocked by Play Unavailable
   const ICON_UNAVAIL_SIGN =
     '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="M6.6 5.4L10.7 8 6.6 10.6Z" fill="currentColor" stroke="none"/></svg>';
+  const ICON_MORE_SVG =
+    '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M3 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0m6.5 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0M16 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"></path></svg>';
 
   const trackCache = new Map();
   const metadataCache = new Map();
@@ -481,13 +483,61 @@
       .pu-queue-next-item:hover {
         background: rgba(255, 255, 255, 0.07);
       }
-      .pu-qn-cover {
+      .pu-qn-cover-wrap {
+        position: relative;
         width: 48px;
         height: 48px;
         border-radius: 4px;
-        object-fit: cover;
-        background: #282828;
+        overflow: hidden;
         flex-shrink: 0;
+        background: #282828;
+      }
+      .pu-qn-cover {
+        width: 48px;
+        height: 48px;
+        object-fit: cover;
+        display: block;
+      }
+      .pu-qn-cover-btn {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border: none;
+        background: rgba(0, 0, 0, 0.52);
+        color: #ffffff;
+        opacity: 0;
+        cursor: pointer;
+        transition: opacity 100ms ease;
+      }
+      .pu-queue-nowplaying:hover .pu-qn-cover-btn,
+      .pu-queue-next-item:hover .pu-qn-cover-btn,
+      .pu-qn-cover-btn:focus-visible {
+        opacity: 1;
+      }
+      .pu-qn-more {
+        width: 32px;
+        height: 32px;
+        border: none;
+        background: transparent;
+        color: var(--spice-subtext, #b3b3b3);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 50%;
+        cursor: pointer;
+        opacity: 0;
+        flex-shrink: 0;
+        transition: opacity 100ms ease, color 100ms ease;
+      }
+      .pu-queue-nowplaying:hover .pu-qn-more,
+      .pu-queue-next-item:hover .pu-qn-more,
+      .pu-qn-more:focus-visible {
+        opacity: 1;
+      }
+      .pu-qn-more:hover {
+        color: #ffffff;
       }
       .pu-qn-info {
         min-width: 0;
@@ -997,13 +1047,105 @@
     return { contextUri: ctxUri, uri, index: idx };
   }
 
+  function findFiberMenuHandlers(rootEl) {
+    if (!rootEl) return null;
+    const targets = [rootEl, rootEl.firstElementChild].filter(Boolean);
+    for (const el of targets) {
+      const fk = Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
+      if (!fk) continue;
+      let node = el[fk];
+      let menuEl = null;
+      let openFn = null;
+      for (let d = 0; d < 14 && node; d++) {
+        const p = node.memoizedProps;
+        if (p?.menu && !menuEl) menuEl = p.menu;
+        if (typeof p?.openContextMenu === "function" && !openFn) openFn = p.openContextMenu;
+        if (menuEl && openFn) return { menuEl, openFn };
+        node = node.return;
+      }
+    }
+    return null;
+  }
+
+  let cachedMenuHandlers = null;
+  function readQueueTemplateHandlers() {
+    const queueRoot = document.querySelector("#Desktop_PanelContainer_Id, .Root__right-sidebar");
+    const sampleLi = queueRoot?.querySelector("li:not(.pu-queue-nowplaying):not(.pu-queue-next-item)");
+    const found =
+      findFiberMenuHandlers(sampleLi) ||
+      findFiberMenuHandlers(document.querySelector('main [role="row"][aria-rowindex]:not(.main-trackList-trackListHeaderRow)'));
+    if (found) cachedMenuHandlers = found;
+    return found || cachedMenuHandlers;
+  }
+
+  function openTrackContextMenu(nativeEvent, targetEl, trackMeta) {
+    if (!trackMeta?.uri || !isTrackUri(trackMeta.uri)) return false;
+    const tpl = readQueueTemplateHandlers();
+    if (!tpl || !Spicetify?.React?.cloneElement) return false;
+
+    const existing = trackCache.get(trackMeta.uri) || {};
+    if (typeof existing.isPlayable !== "boolean") {
+      trackCache.set(trackMeta.uri, {
+        ...existing,
+        isPlayable: false,
+        contextUri: trackMeta.contextUri || existing.contextUri || null,
+        index: typeof trackMeta.index === "number" ? trackMeta.index : existing.index ?? null,
+      });
+    }
+
+    const artists = trackMeta.artistObjects?.length
+      ? trackMeta.artistObjects
+      : (trackMeta.artists || []).map((name) => ({ name, uri: "" }));
+
+    const clonedMenu = Spicetify.React.cloneElement(tpl.menuEl, {
+      uri: trackMeta.uri,
+      uid: `pu-${trackMeta.uri.split(":").pop()}`,
+      albumUri: trackMeta.albumUri || undefined,
+      artists,
+      contextUri: trackMeta.contextUri || undefined,
+      entityContextUri: trackMeta.contextUri || undefined,
+      canSaveToLibrary: true,
+      canAddToQueue: true,
+    });
+
+    const rect = targetEl.getBoundingClientRect();
+    const clientX = nativeEvent?.clientX || Math.round(rect.left + 12);
+    const clientY = nativeEvent?.clientY || Math.round(rect.bottom + 4);
+    const ev =
+      nativeEvent instanceof MouseEvent
+        ? nativeEvent
+        : new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX, clientY });
+
+    const synthEv = {
+      nativeEvent: ev,
+      clientX,
+      clientY,
+      target: targetEl,
+      currentTarget: targetEl,
+      persist() {},
+      preventDefault() {},
+      stopPropagation() {},
+    };
+
+    try {
+      tpl.openFn(synthEv, clonedMenu);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function createQueueRowElement(item, isNowPlaying = false) {
     const li = document.createElement("li");
     li.className = isNowPlaying ? "pu-queue-nowplaying" : "pu-queue-next-item";
     li.dataset.puUri = item.uri;
     if (typeof item.index === "number") li.dataset.puIndex = String(item.index);
+    const titleText = item.name || "Unknown Track";
     li.innerHTML = `
-      <img class="pu-qn-cover" alt="" />
+      <div class="pu-qn-cover-wrap">
+        <img class="pu-qn-cover" alt="" />
+        <button type="button" class="pu-qn-cover-btn" aria-label="${isNowPlaying && ytPlaying ? "Pause" : "Play"} ${escapeHtml(titleText)}">${isNowPlaying && ytPlaying ? ICON_PAUSE_SVG : ICON_PLAY_SVG}</button>
+      </div>
       <div class="pu-qn-info">
         <div class="pu-qn-title-row">
           <div class="pu-qn-title"></div>
@@ -1011,9 +1153,10 @@
         </div>
         <div class="pu-qn-artist"></div>
       </div>
+      <button type="button" class="pu-qn-more" aria-haspopup="menu" aria-label="More options for ${escapeHtml(titleText)}" title="More options">${ICON_MORE_SVG}</button>
     `;
     li.querySelector(".pu-qn-cover").src = item.cover || "";
-    li.querySelector(".pu-qn-title").textContent = item.name || "Unknown Track";
+    li.querySelector(".pu-qn-title").textContent = titleText;
     li.querySelector(".pu-qn-artist").textContent =
       (Array.isArray(item.artists) ? item.artists.join(", ") : "") || "Unknown Artist";
     return li;
@@ -1065,10 +1208,16 @@
             mirror = createQueueRowElement(activeSession.meta, true);
             nativeNowLi.insertAdjacentElement("afterend", mirror);
           } else {
+            mirror.dataset.puUri = activeSession.meta.uri;
             mirror.querySelector(".pu-qn-cover").src = activeSession.meta.cover || "";
             mirror.querySelector(".pu-qn-title").textContent = activeSession.meta.name || "Unknown Track";
             mirror.querySelector(".pu-qn-artist").textContent =
               activeSession.meta.artists?.join(", ") || "Unknown Artist";
+            const coverBtn = mirror.querySelector(".pu-qn-cover-btn");
+            if (coverBtn) {
+              coverBtn.innerHTML = ytPlaying ? ICON_PAUSE_SVG : ICON_PLAY_SVG;
+              coverBtn.setAttribute("aria-label", `${ytPlaying ? "Pause" : "Play"} ${activeSession.meta.name || "track"}`);
+            }
           }
         }
       }
@@ -1401,6 +1550,11 @@
     if (!barMirrors) return;
     barMirrors.playBtn.innerHTML = ytPlaying ? ICON_PAUSE_SVG : ICON_PLAY_SVG;
     barMirrors.playBtn.setAttribute("aria-label", ytPlaying ? "Pause" : "Play");
+    const qNowBtn = document.querySelector(".pu-queue-nowplaying .pu-qn-cover-btn");
+    if (qNowBtn) {
+      qNowBtn.innerHTML = ytPlaying ? ICON_PAUSE_SVG : ICON_PLAY_SVG;
+      qNowBtn.setAttribute("aria-label", `${ytPlaying ? "Pause" : "Play"} ${activeSession?.meta?.name || "track"}`);
+    }
   }
 
   function stopPlayback() {
@@ -1431,7 +1585,7 @@
   }
 
   function togglePlayPause() {
-    if (!ytFrame || !activeSession) return;
+    if (!activeSession) return;
     if (ytPlaying) {
       ytPlaying = false;
       updatePlayButtonUi();
@@ -1457,7 +1611,6 @@
     }
 
     ytReady = false;
-    ytPlaying = true;
     ytCurrentTime = 0;
     ytDuration = Number(cand.duration) || Math.round((activeSession?.meta?.durationMs || 0) / 1000);
     lastVolume = -1;
@@ -1475,7 +1628,7 @@
     ifr.referrerPolicy = "strict-origin-when-cross-origin";
     ifr.src =
       `https://www.youtube.com/embed/${encodeURIComponent(cand.videoId)}` +
-      `?autoplay=1&enablejsapi=1&playsinline=1&rel=0&origin=${encodeURIComponent(location.origin)}`;
+      `?autoplay=${ytPlaying ? "1" : "0"}&enablejsapi=1&playsinline=1&rel=0&origin=${encodeURIComponent(location.origin)}`;
 
     const sendListen = () => {
       try {
@@ -1525,7 +1678,7 @@
       ytReady = true;
       clearTimeout(readyRetryTimer);
       syncSpotifyVolumeToYt(true);
-      postYtCommand("playVideo");
+      postYtCommand(ytPlaying ? "playVideo" : "pauseVideo");
       return;
     }
 
@@ -1947,7 +2100,34 @@
     document.addEventListener(
       "click",
       (e) => {
-        // Click on Queue injected upcoming unavailable row
+        // Queue card More Options (...) button or Play/Pause click
+        const qMoreBtn = e.target?.closest?.(".pu-qn-more");
+        if (qMoreBtn) {
+          const li = qMoreBtn.closest(".pu-queue-nowplaying, .pu-queue-next-item");
+          const uri = li?.dataset?.puUri;
+          if (li && isTrackUri(uri)) {
+            e.preventDefault();
+            e.stopPropagation();
+            const meta = metadataCache.get(uri) || activeSession?.meta || { uri };
+            openTrackContextMenu(e, qMoreBtn, {
+              ...meta,
+              uri,
+              contextUri: li.dataset.puContext || activeSession?.contextUri || null,
+              index: li.dataset.puIndex !== undefined ? Number(li.dataset.puIndex) : activeSession?.index ?? null,
+            });
+          }
+          return;
+        }
+
+        const qNowItem = e.target?.closest?.(".pu-queue-nowplaying");
+        if (qNowItem && e.target?.closest?.(".pu-qn-cover-btn")) {
+          e.preventDefault();
+          e.stopPropagation();
+          togglePlayPause();
+          return;
+        }
+
+        // Click on Queue injected upcoming unavailable row (cover button or row)
         const queueItem = e.target?.closest?.(".pu-queue-next-item");
         if (queueItem) {
           lastManualActionAt = Date.now();
@@ -2062,6 +2242,40 @@
             progress: 0,
             at: Date.now(),
           };
+        }
+      },
+      true
+    );
+
+    document.addEventListener(
+      "contextmenu",
+      (e) => {
+        const qItem = e.target?.closest?.(".pu-queue-nowplaying, .pu-queue-next-item");
+        if (qItem) {
+          const uri = qItem.dataset.puUri;
+          if (isTrackUri(uri)) {
+            e.preventDefault();
+            e.stopPropagation();
+            const meta = metadataCache.get(uri) || activeSession?.meta || { uri };
+            openTrackContextMenu(e, qItem, {
+              ...meta,
+              uri,
+              contextUri: qItem.dataset.puContext || activeSession?.contextUri || null,
+              index: qItem.dataset.puIndex !== undefined ? Number(qItem.dataset.puIndex) : activeSession?.index ?? null,
+            });
+          }
+          return;
+        }
+
+        const barLeft = e.target?.closest?.(".pu-mirror-left");
+        if (barLeft && activeSession?.meta?.uri) {
+          e.preventDefault();
+          e.stopPropagation();
+          openTrackContextMenu(e, barLeft, {
+            ...activeSession.meta,
+            contextUri: activeSession.contextUri,
+            index: activeSession.index,
+          });
         }
       },
       true

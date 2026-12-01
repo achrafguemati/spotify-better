@@ -100,7 +100,7 @@ Exit `0` means healthy, `10` means it would repair on next launch.
 
 ## Extensions included
 
-### Play Unavailable (`v1.5.0`)
+### Play Unavailable (`v1.6.0`)
 
 [`extensions/play-unavailable.js`](extensions/play-unavailable.js) (also published separately at [achrafguemati/play-unavailable](https://github.com/achrafguemati/play-unavailable)) makes greyed-out and unavailable Spotify tracks look and play just like normal songs inside Spotify's default bottom Playbar:
 

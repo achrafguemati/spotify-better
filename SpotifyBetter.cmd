@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 title Spotify Better - Spicetify Clean Update
 
-set "APP_VERSION=1.1.0"
+set "APP_VERSION=1.1.1"
 
 set "LOCAL_PS=%~dp0SpotUpdate.ps1"
 set "APPDATA_PS=%APPDATA%\spicetify\SpotUpdate.ps1"

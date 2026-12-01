@@ -513,11 +513,11 @@ function Get-CompanionExtensions {
         [ordered]@{
             key          = 'marketplace:installed:achrafguemati/play-unavailable/play-unavailable.js'
             name         = 'Play Unavailable'
-            description  = 'Play greyed-out and unavailable Spotify tracks seamlessly with subtle availability indicators, Queue Next-Up sync, and default Playbar controls.'
+            description  = 'Play greyed-out and unavailable Spotify tracks seamlessly using Spotify''s default bottom Playbar with Queue sync and native context menus.'
             main         = 'play-unavailable.js'
             user         = 'achrafguemati'
             repo         = 'play-unavailable'
-            branch       = 'v1.5.0'
+            branch       = 'v1.6.0'
             tags         = @('playback', 'unavailable', 'youtube', 'utility')
         }
     )
