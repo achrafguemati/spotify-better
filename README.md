@@ -101,9 +101,9 @@ Exit `0` means healthy, `10` means it would repair on next launch.
 
 ### Open in YouTube
 
-[`extensions/open-in-youtube.js`](extensions/open-in-youtube.js) (also published separately at [achrafguemati/open-in-youtube](https://github.com/achrafguemati/open-in-youtube)) adds **Open in YouTube** to the track right-click menu and opens the best-matching official music video directly on YouTube (`youtube.com/watch?v=...`).
+[`extensions/open-in-youtube.js`](extensions/open-in-youtube.js) (also published separately at [achrafguemati/open-in-youtube](https://github.com/achrafguemati/open-in-youtube)) adds **Open in YouTube** and **Copy YouTube Link** to the track right-click menu, matching the official music video directly on YouTube (`youtube.com/watch?v=...`).
 
-No API key, no quota, no account. It scores candidates using official/verified artist signals, view counts, and track duration (with automatic session caching and YouTube search fallback), and works on up to 8 selected tracks at once.
+No API key, no quota, no account. It scores candidates using multilingual official-clip markers, artist channel authority, relative view dominance, and track duration (with session caching and YouTube search fallback), and works on up to 8 selected tracks at once.
 
 Install from **Spicetify Marketplace** (recommended so it appears under **Installed**):
 
