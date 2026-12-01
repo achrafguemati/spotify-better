@@ -1,0 +1,12 @@
+# Logs and local state
+*.log
+*.log.old
+
+# OS noise
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Editors
+.vscode/
+.idea/

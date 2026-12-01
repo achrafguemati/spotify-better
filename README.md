@@ -1,0 +1,184 @@
+# Spotify Better
+
+A clean, self-contained Windows tool that keeps **Spicetify** working after every Spotify update.
+
+Spotify replaces its own files when it updates, which wipes the Spicetify patch. This tool checks, re-applies and verifies everything automatically — using **only official Spicetify GitHub releases**. Nothing is bundled, nothing is repacked, and no third-party binary is downloaded.
+
+> **What this is not:** Spicetify does not unlock Spotify Premium. It restyles and extends the Spotify desktop client. This tool only makes sure it keeps working.
+
+---
+
+## Two ways to run it
+
+Both do exactly the same thing. Pick whichever you prefer.
+
+| | Method | Best for |
+|---|---|---|
+| **1** | **Default** — download the two files and run the `.cmd` | Most users |
+| **2** | **One-line** — `irm … \| iex` in PowerShell | Fastest; nothing to download by hand |
+
+### Method 1 — Default (download and run)
+
+1. Download **`SpotifyBetter.cmd`** and **`SpotUpdate.ps1`**.
+2. Keep both in the **same folder** — the `.cmd` looks for the `.ps1` next to it.
+3. Double-click **`SpotifyBetter.cmd`**.
+
+No administrator rights are needed. Spicetify installs and patches inside your user profile.
+
+The window stays open at the end and reports the result, so nothing disappears before you can read it.
+
+### Method 2 — One-line (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/achrafguemati/spotify-better/main/bootstrap.ps1 | iex
+```
+
+It downloads the two files into `%TEMP%\SpotifyBetter`, prints the **SHA-256** of each one, then runs the tool.
+
+> **Security note:** `irm … | iex` executes remote code with your privileges. That is the same pattern malware droppers use, so antivirus may flag it. Only use it if you trust this repository — otherwise use **Method 1**.
+
+---
+
+## What it does
+
+| Step | Action |
+|---|---|
+| 1 | Makes sure the Spicetify CLI exists — installs it from the official `spicetify/cli` source if not |
+| 2 | Compares your installed Spicetify CLI and Marketplace against the latest official releases |
+| 3 | Detects whether Spotify replaced its files since the last patch |
+| 4 | Closes Spotify gracefully (never force-kills a mid-save session first) |
+| 5 | Downloads `marketplace.zip` **from `spicetify/marketplace` releases only** and stages it |
+| 6 | Clears the stale backup, re-patches Spotify, re-registers your extensions and Marketplace app |
+| 7 | Verifies the patch is really active — refuses to report success otherwise |
+| 8 | Restarts Spotify patched |
+
+Everything is idempotent: running it twice in a row is safe and does nothing extra the second time.
+
+---
+
+## Commands
+
+```
+SpotifyBetter.cmd              :: check, update and repair (default)
+SpotifyBetter.cmd status       :: health report — changes nothing
+SpotifyBetter.cmd repair       :: force a clean re-apply
+SpotifyBetter.cmd sync         :: refresh the Marketplace settings backup
+SpotifyBetter.cmd logs         :: open the log file
+SpotifyBetter.cmd help         :: usage
+SpotifyBetter.cmd --sync       :: also refresh the backup during update
+SpotifyBetter.cmd --force      :: re-apply even when nothing looks out of date
+```
+
+`status` is read-only and safe to run at any time.
+
+---
+
+## Optional: repair at launch (recommended)
+
+`SpotLauncher.vbs` sits between you and Spotify. When you open Spotify it checks
+the patch first — if an update wiped it, the launcher repairs everything silently
+and then opens Spotify. No window, no prompts, no waiting.
+
+Use it as your Spotify icon instead of `Spotify.exe`, or start it at login:
+
+```
+install-autostart.cmd           :: start Spotify Better at login
+install-autostart.cmd remove    :: undo it
+```
+
+The launcher writes to the same log, so `SpotifyBetter.cmd logs` shows what it did.
+Test it without launching anything:
+
+```
+cscript //nologo SpotLauncher.vbs --dry-run
+```
+
+Exit `0` means healthy, `10` means it would repair on next launch.
+
+---
+
+## Verification
+
+`SpotifyBetter.cmd status` ends with a single machine-checkable verdict:
+
+```
+  Spicetify health report
+  ----------------------
+
+  [ OK ]  Spicetify CLI            2.46.7
+  [ OK ]  CLI up to date           2.46.7
+  [ OK ]  Marketplace app          1.0.12
+  [ OK ]  Marketplace up to date   1.0.12
+
+  [ OK ]  Spotify installed        1.3.11.2657
+  [ OK ]  Backup matches Spotify   1.3.11.2657.gab535a3f4acc
+  [ OK ]  Spicetify backup folder  present
+
+  [ OK ]  Patch active             xpui injected
+  [ OK ]  Config correct           marketplace + restore registered
+
+  ----------------------
+  HEALTHY - Spicetify is patched and up to date.
+```
+
+If Spotify updated, the backup version check flips to `[FAIL]` and the verdict becomes `NEEDS REPAIR`. The updater will not report success unless `xpui\index.html` really contains the injected wrapper afterwards.
+
+---
+
+## Why "clean"
+
+Most Spicetify updaters on GitHub are re-uploads: a stale fork of the CLI, or a repacked Marketplace zip of unknown origin.
+
+This tool downloads nothing of its own. Every component comes from these official sources:
+
+| Component | Source |
+|---|---|
+| Spicetify CLI | `raw.githubusercontent.com/spicetify/cli/main/install.ps1` |
+| CLI updates | `spicetify upgrade` |
+| Marketplace | `api.github.com/repos/spicetify/marketplace/releases/latest` |
+
+Because nothing is vendored, the tool can never ship an outdated or tampered copy. There is no binary payload to trust — the repository only contains readable text scripts.
+
+---
+
+## Requirements
+
+- Windows 10 / 11
+- Spotify desktop client installed normally (`%APPDATA%\Spotify`)
+- PowerShell 5.1 (built into Windows)
+- **Node.js** — only needed once, to capture your Marketplace extension list for the restore step. Without it the tool still works, but it warns that the backup was not refreshed.
+
+---
+
+## Logs
+
+Every run is written to:
+
+```
+%APPDATA%\spicetify\spotupdate.log
+```
+
+The log rotates at 512 KB. `SpotifyBetter.cmd logs` opens it.
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `SpotUpdate.ps1 was not found` | Keep both files in the same folder. If you use the launcher, reinstall so `%APPDATA%\spicetify\SpotUpdate.ps1` exists. |
+| `Spicetify needs repair, but Spotify is currently running` | Close Spotify completely (tray icon → Exit) and run again. |
+| Extensions disappeared after an update | Run `SpotifyBetter.cmd sync` with Spotify closed to rebuild the backup, then `SpotifyBetter.cmd`. |
+| `Node.js is not installed` warning | Install it from [nodejs.org](https://nodejs.org), then run `SpotifyBetter.cmd sync`. |
+| Status says `NEEDS REPAIR` every time | Open the log — the failing step is logged with its exit code. |
+| Antivirus flags the download | It runs PowerShell to patch a signed app. Add an exclusion, or use Method 1. |
+
+---
+
+## Disclaimer
+
+This project is not affiliated with Spotify AB or the Spicetify team. Modifying the Spotify client may violate Spotify's Terms of Service and can break at any time after an update. Spicetify itself is open-source software maintained by its own authors. Use at your own risk.
+
+## License
+
+[MIT](LICENSE)
