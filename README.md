@@ -63,6 +63,7 @@ SpotifyBetter.cmd              :: check, update and repair (default)
 SpotifyBetter.cmd status       :: health report — changes nothing
 SpotifyBetter.cmd repair       :: force a clean re-apply
 SpotifyBetter.cmd sync         :: refresh the Marketplace settings backup
+SpotifyBetter.cmd extensions   :: install/update Play Unavailable & Open in YouTube
 SpotifyBetter.cmd logs         :: open the log file
 SpotifyBetter.cmd help         :: usage
 SpotifyBetter.cmd --sync       :: also refresh the backup during update
@@ -99,24 +100,36 @@ Exit `0` means healthy, `10` means it would repair on next launch.
 
 ## Extensions included
 
-### Open in YouTube
+### Play Unavailable (`v1.5.0`)
+
+[`extensions/play-unavailable.js`](extensions/play-unavailable.js) (also published separately at [achrafguemati/play-unavailable](https://github.com/achrafguemati/play-unavailable)) makes greyed-out and unavailable Spotify tracks look and play just like normal songs inside Spotify's default bottom Playbar:
+
+- **Default Spotify Look**: Un-greys unavailable rows across playlists, albums, Liked Songs, and search results, swaps the padlock icon for a standard play triangle, marks unavailable tracks with a subtle green play-circle badge, and keeps only the active track highlighted green.
+- **Queue Sync**: Displays the active unavailable track under **Now playing** and splices upcoming unavailable tracks into **Next from** so playlists do not skip them silently on **Next**, **Previous**, or track end.
+- **Full Bottom Playbar Control**: Clickable cover art and artist links, Save to Liked Songs toggle, Play/Pause, progress scrubbing, Repeat One/Context support, Volume/Mute sync, Spacebar shortcut, and right-click → **Play Unavailable Track**.
+
+### Open in YouTube (`v2.2.1`)
 
 [`extensions/open-in-youtube.js`](extensions/open-in-youtube.js) (also published separately at [achrafguemati/open-in-youtube](https://github.com/achrafguemati/open-in-youtube)) adds **Open in YouTube** and **Copy YouTube Link** to the track right-click menu, matching the official music video directly on YouTube (`youtube.com/watch?v=...`).
 
 No API key, no quota, no account. It scores candidates using multilingual official-clip markers, artist channel authority, relative view dominance, and track duration (with session caching and YouTube search fallback), and works on up to 8 selected tracks at once.
 
-Install from **Spicetify Marketplace** (recommended so it appears under **Installed**):
+### Installing the companion extensions
 
-1. Open Marketplace → **Extensions** → search **Open in YouTube**.
-2. Click **Install**.
-
-Or install manually:
+**Quick install via script (recommended — registers both under Marketplace → Installed):**
 
 ```
+SpotifyBetter.cmd extensions
+```
+
+Or install individually from **Spicetify Marketplace** → **Extensions** (search **Play Unavailable** or **Open in YouTube**), or manually:
+
+```
+copy extensions\play-unavailable.js "%APPDATA%\spicetify\Extensions\"
 copy extensions\open-in-youtube.js "%APPDATA%\spicetify\Extensions\"
 ```
 
-Then add `open-in-youtube.js` to the `extensions` value in `%APPDATA%\spicetify\config-xpui.ini` (pipe-separated), and run `spicetify apply` with Spotify closed.
+Then add `play-unavailable.js|open-in-youtube.js` to the `extensions` value in `%APPDATA%\spicetify\config-xpui.ini` (pipe-separated), and run `spicetify apply` with Spotify closed.
 
 ---
 

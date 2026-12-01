@@ -1,0 +1,2267 @@
+// NAME: Play Unavailable
+// AUTHOR: achrafguemati
+// DESCRIPTION: Play greyed-out and unavailable Spotify tracks seamlessly with subtle availability indicators, Queue Next-Up sync, and default Playbar controls.
+
+(function PlayUnavailable() {
+  if (window.__playUnavailableRegistered) return;
+  window.__playUnavailableRegistered = true;
+
+  const VERSION = "1.5.0";
+  const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
+  const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
+  const SEARCH_DEFS = ["searchDesktop", "searchModalResults", "searchTracks"];
+
+  const PIPED_INSTANCES = [
+    "https://api.piped.private.coffee",
+    "https://pipedapi.ducks.party",
+  ];
+  const INVIDIOUS_INSTANCES = [
+    "https://yt.chocolatemoo53.com",
+    "https://inv.nadeko.net",
+  ];
+
+  const POSITIVE_MARKERS = [
+    "official music video",
+    "official video",
+    "official audio",
+    "music video",
+    "clip officiel",
+    "video officiel",
+    "officiel",
+    "audio officiel",
+    "videoclip",
+    "video clip",
+    "official lyric",
+    "lyrics",
+    "paroles",
+    "vevo",
+    "topic",
+  ];
+
+  const PENALTY_MARKERS = [
+    "cover",
+    "karaoke",
+    "instrumental",
+    "nightcore",
+    "slowed",
+    "reverb",
+    "sped up",
+    "8d audio",
+    "reaction",
+    "review",
+    "tutorial",
+    "piano",
+    "guitar",
+    "violin",
+    "drum",
+    "remix",
+    "bootleg",
+    "mashup",
+    "live",
+    "concert",
+    "festival",
+    "teaser",
+    "trailer",
+    "snippet",
+    "ringtone",
+    "shorts",
+    "#shorts",
+  ];
+
+  const ICON_PLAY_SVG =
+    '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z"></path></svg>';
+  const ICON_PAUSE_SVG =
+    '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z"></path></svg>';
+  const ICON_SAVED_SVG =
+    '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="#1ed760"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8m11.748-1.97a.75.75 0 0 0-1.06-1.06l-4.47 4.47-1.405-1.406a.75.75 0 1 0-1.061 1.06l2.466 2.467 5.53-5.53z"></path></svg>';
+  const ICON_UNSAVED_SVG =
+    '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8"></path><path d="M11.75 8a.75.75 0 0 1-.75.75H8.75V11a.75.75 0 0 1-1.5 0V8.75H5a.75.75 0 0 1 0-1.5h2.25V5a.75.75 0 0 1 1.5 0v2.25H11a.75.75 0 0 1 .75.75"></path></svg>';
+  // Subtle rounded play-bridge icon indicating unavailable on Spotify & unlocked by Play Unavailable
+  const ICON_UNAVAIL_SIGN =
+    '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="M6.6 5.4L10.7 8 6.6 10.6Z" fill="currentColor" stroke="none"/></svg>';
+
+  const trackCache = new Map();
+  const metadataCache = new Map();
+  const contextTrackCache = new Map();
+  const ytCandidateCache = new Map();
+
+  let contextMenuRegistered = false;
+  let routeListenerAttached = false;
+  let playerSyncAttached = false;
+  let barMirrors = null;
+  let ytHost = null;
+  let ytFrame = null;
+  let ytReady = false;
+  let ytPlaying = false;
+  let ytCurrentTime = 0;
+  let ytDuration = 0;
+  let lastVolume = -1;
+  let lastMuted = null;
+  let volumeSyncTimer = null;
+  let lastManualActionAt = 0;
+  let lastNativeTrack = null;
+  let msgSeq = 1;
+  let playRequestSeq = 0;
+  let activeSession = null;
+  let readyRetryTimer = null;
+  let errorFallbackTimer = null;
+  let isSeeking = false;
+  let isMutatingDom = false;
+
+  function notify(msg, isError = false) {
+    try {
+      Spicetify.showNotification(msg, isError);
+    } catch {
+      console[isError ? "error" : "log"]("[play-unavailable]", msg);
+    }
+  }
+
+  function isTrackUri(uri) {
+    return typeof uri === "string" && TRACK_URI_RE.test(uri);
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function normalizeText(str) {
+    return String(str || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[\[\(][^\]\)]*(?:feat|ft|with|official|audio|video|remaster|version|clean|explicit)[^\]\)]*[\]\)]/gi, " ")
+      .replace(/[^a-z0-9\u0600-\u06ff\u0400-\u04ff]+/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function cleanTitleForQuery(title) {
+    return String(title || "")
+      .replace(/\s*[\[\(](?:feat\.?|ft\.?|with)\s+[^\]\)]+[\]\)]/gi, "")
+      .replace(/\s+-\s+(?:remaster(?:ed)?|single version|album version|explicit|clean).*$/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function formatSeconds(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${String(r).padStart(2, "0")}`;
+  }
+
+  function getStyles() {
+    return `
+      /* Un-grey unavailable rows smoothly across playlist, album, artist, search, and Liked Songs */
+      [data-pu-unplayable="true"] > div,
+      [data-pu-unplayable="true"] .main-trackList-trackListRow,
+      [data-pu-unplayable="true"] .main-trackList-rowMarker,
+      [data-pu-unplayable="true"] .main-trackList-rowSectionStart,
+      [data-pu-unplayable="true"] .main-trackList-rowSectionStart img,
+      [data-pu-unplayable="true"] .main-trackList-rowMainContent,
+      [data-pu-unplayable="true"] .main-trackList-rowSectionVariable,
+      [data-pu-unplayable="true"] .main-trackList-rowSectionVariable > *,
+      [data-pu-unplayable="true"] .main-trackList-duration {
+        opacity: 1 !important;
+        filter: none !important;
+      }
+      [data-pu-unplayable="true"] .main-trackList-rowMainContent > div:first-child,
+      [data-pu-unplayable="true"] .main-trackList-rowMainContent a[href^="/track/"],
+      [data-pu-unplayable="true"] .main-trackList-rowMainContentTitle {
+        color: var(--spice-text, #ffffff) !important;
+      }
+
+      /* Subtle native-style icon marking tracks unlocked by Play Unavailable */
+      .pu-unavail-sign {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: #1ed760;
+        opacity: 0.72;
+        flex-shrink: 0;
+        line-height: 1;
+        vertical-align: middle;
+        transition: opacity 120ms ease, transform 120ms ease;
+      }
+      .pu-row-sign {
+        margin-right: 10px;
+        cursor: pointer;
+        border: none;
+        background: transparent;
+        padding: 2px;
+      }
+      [data-pu-unplayable="true"]:hover .pu-row-sign,
+      [data-pu-active-row="true"] .pu-row-sign {
+        opacity: 1;
+      }
+      .pu-row-sign:hover {
+        transform: scale(1.12);
+      }
+
+      /* Suppress stale green highlight on previously paused Spotify track while unavailable track plays */
+      body.pu-active-bar main [role="row"]:not([data-pu-active-row="true"]) .main-trackList-rowMainContentTitle,
+      body.pu-active-bar main [role="row"]:not([data-pu-active-row="true"]) .main-trackList-rowMainContent > div:first-child,
+      body.pu-active-bar main [role="row"]:not([data-pu-active-row="true"]) .main-trackList-rowMainContent a[href^="/track/"] {
+        color: var(--spice-text, #ffffff) !important;
+      }
+      body.pu-active-bar main [role="row"]:not([data-pu-active-row="true"]) .main-trackList-number {
+        color: var(--spice-subtext, #b3b3b3) !important;
+        opacity: 1 !important;
+      }
+      body.pu-active-bar main [role="row"]:not([data-pu-active-row="true"]) .main-trackList-rowMarker img[src*="equaliser"] {
+        display: none !important;
+      }
+      body.pu-active-bar main [role="row"]:not([data-pu-active-row="true"]) .main-trackList-rowMarker:has(img[src*="equaliser"])::before {
+        content: attr(data-pu-row-num);
+        color: var(--spice-subtext, #b3b3b3);
+        font-size: 16px;
+        font-variant-numeric: tabular-nums;
+      }
+      body.pu-active-bar main [role="row"]:not([data-pu-active-row="true"]):hover .main-trackList-rowMarker:has(img[src*="equaliser"])::before {
+        opacity: 0 !important;
+      }
+
+      /* Active unavailable row matches Spotify's native green title + row number + equalizer */
+      [data-pu-active-row="true"] .main-trackList-rowMarker {
+        position: relative;
+      }
+      [data-pu-active-row="true"] .main-trackList-rowMainContent > div:first-child,
+      [data-pu-active-row="true"] .main-trackList-rowMainContent a[href^="/track/"],
+      [data-pu-active-row="true"] .main-trackList-rowMainContentTitle,
+      [data-pu-active-row="true"] .main-trackList-number {
+        color: var(--spice-button, #1ed760) !important;
+      }
+      [data-pu-active-row="true"][data-pu-playing="true"]:not(:hover) .main-trackList-number {
+        opacity: 0 !important;
+      }
+      [data-pu-active-row="true"][data-pu-playing="true"]:not(:hover) .main-trackList-rowMarker::after {
+        content: "";
+        position: absolute;
+        width: 14px;
+        height: 14px;
+        background: url("/images/equaliser-animated-green.gif") no-repeat center / contain;
+        pointer-events: none;
+      }
+
+      /* Replace unavailable padlock icon cleanly with Spotify's default play/pause triangle */
+      [data-pu-unplayable="true"] .main-trackList-rowImagePlayButton {
+        pointer-events: auto !important;
+        cursor: pointer !important;
+        color: #ffffff !important;
+      }
+      [data-pu-unplayable="true"]:hover .main-trackList-rowImagePlayButton {
+        opacity: 1 !important;
+      }
+      [data-pu-unplayable="true"]:hover .main-trackList-number {
+        opacity: 0 !important;
+      }
+      [data-pu-unplayable="true"] .main-trackList-rowImagePlayButton svg {
+        display: none !important;
+      }
+      [data-pu-unplayable="true"] .main-trackList-rowImagePlayButton::after {
+        content: "";
+        display: block;
+        width: 16px;
+        height: 16px;
+        margin: auto;
+        background-color: currentColor;
+        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z'/%3E%3C/svg%3E") no-repeat center / contain;
+      }
+      [data-pu-active-row="true"][data-pu-playing="true"] .main-trackList-rowImagePlayButton::after {
+        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z'/%3E%3C/svg%3E") no-repeat center / contain;
+      }
+
+      /* Invisible background player host inside viewport so Chromium never throttles audio */
+      .pu-yt-host {
+        position: fixed;
+        right: 0;
+        bottom: 0;
+        width: 320px;
+        height: 180px;
+        opacity: 1;
+        pointer-events: none;
+        z-index: -1;
+        overflow: hidden;
+      }
+      .pu-yt-host iframe {
+        width: 320px;
+        height: 180px;
+        border: 0;
+      }
+
+      /* Mirror slots injected unobtrusively into Spotify's real Playbar when pu-active-bar is on */
+      .pu-mirror-left,
+      .pu-mirror-play,
+      .pu-mirror-pos,
+      .pu-mirror-dur,
+      .pu-mirror-bar,
+      .pu-queue-nowplaying {
+        display: none;
+      }
+
+      body.pu-active-bar .main-nowPlayingBar-left > :not(.pu-mirror-left) {
+        display: none !important;
+      }
+      body.pu-active-bar .pu-mirror-left {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        min-width: 0;
+        padding-left: 8px;
+      }
+      .pu-ml-cover {
+        width: 56px;
+        height: 56px;
+        border-radius: 4px;
+        object-fit: cover;
+        background: #282828;
+        flex-shrink: 0;
+        cursor: pointer;
+      }
+      .pu-ml-info {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .pu-ml-title-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .pu-ml-title {
+        font-size: 14px;
+        font-weight: 400;
+        color: var(--spice-text, #ffffff);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        text-decoration: none;
+        cursor: pointer;
+      }
+      .pu-ml-title:hover {
+        text-decoration: underline;
+      }
+      .pu-ml-artists {
+        font-size: 12px;
+        color: var(--spice-subtext, #b3b3b3);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .pu-ml-artists a {
+        color: inherit;
+        text-decoration: none;
+      }
+      .pu-ml-artists a:hover {
+        color: var(--spice-text, #ffffff);
+        text-decoration: underline;
+      }
+      .pu-ml-save-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        margin-left: 4px;
+        flex-shrink: 0;
+        border: none;
+        background: transparent;
+        color: var(--spice-subtext, #b3b3b3);
+        cursor: pointer;
+        padding: 4px;
+      }
+      .pu-ml-save-btn:hover {
+        color: var(--spice-text, #ffffff);
+        transform: scale(1.06);
+      }
+
+      body.pu-active-bar [data-testid="control-button-playpause"] {
+        display: none !important;
+      }
+      body.pu-active-bar .pu-mirror-play {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        border: none;
+        background: #ffffff;
+        color: #000000;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: transform 80ms ease;
+      }
+      body.pu-active-bar .pu-mirror-play:hover {
+        transform: scale(1.06);
+      }
+
+      body.pu-active-bar [data-testid="playback-position"]:not(.pu-mirror-pos),
+      body.pu-active-bar [data-testid="playback-duration"]:not(.pu-mirror-dur) {
+        display: none !important;
+      }
+      body.pu-active-bar .pu-mirror-pos,
+      body.pu-active-bar .pu-mirror-dur {
+        display: block;
+        min-width: 40px;
+        font-size: 12px;
+        color: var(--spice-subtext, #b3b3b3);
+        font-variant-numeric: tabular-nums;
+      }
+      body.pu-active-bar .pu-mirror-pos {
+        text-align: right;
+      }
+      body.pu-active-bar .pu-mirror-dur {
+        text-align: left;
+      }
+
+      body.pu-active-bar [data-testid="playback-progressbar"] > :not(.pu-mirror-bar) {
+        display: none !important;
+      }
+      body.pu-active-bar .pu-mirror-bar {
+        display: flex;
+        align-items: center;
+        width: 100%;
+        height: 12px;
+        cursor: pointer;
+      }
+      .pu-mb-track {
+        position: relative;
+        width: 100%;
+        height: 4px;
+        border-radius: 2px;
+        background: rgba(255, 255, 255, 0.3);
+      }
+      .pu-mb-fill {
+        position: relative;
+        height: 100%;
+        width: 0%;
+        border-radius: 2px;
+        background: #ffffff;
+      }
+      .pu-mirror-bar:hover .pu-mb-fill {
+        background: #1ed760;
+      }
+      .pu-mb-thumb {
+        position: absolute;
+        right: -6px;
+        top: 50%;
+        transform: translateY(-50%);
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: #ffffff;
+        box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
+        opacity: 0;
+        transition: opacity 100ms ease;
+      }
+      .pu-mirror-bar:hover .pu-mb-thumb {
+        opacity: 1;
+      }
+
+      /* Queue Now Playing & Upcoming Next-From items */
+      body.pu-active-bar .pu-queue-stale-hidden {
+        display: none !important;
+      }
+      body.pu-active-bar .pu-queue-nowplaying,
+      .pu-queue-next-item {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 8px;
+        border-radius: 6px;
+        list-style: none;
+        cursor: pointer;
+      }
+      body.pu-active-bar .pu-queue-nowplaying:hover,
+      .pu-queue-next-item:hover {
+        background: rgba(255, 255, 255, 0.07);
+      }
+      .pu-qn-cover {
+        width: 48px;
+        height: 48px;
+        border-radius: 4px;
+        object-fit: cover;
+        background: #282828;
+        flex-shrink: 0;
+      }
+      .pu-qn-info {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .pu-qn-title-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .pu-qn-title {
+        font-size: 16px;
+        font-weight: 400;
+        color: var(--spice-text, #ffffff);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .pu-queue-nowplaying .pu-qn-title {
+        color: #1ed760;
+      }
+      .pu-qn-artist {
+        font-size: 14px;
+        color: var(--spice-subtext, #b3b3b3);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+    `;
+  }
+
+  function injectStyles() {
+    if (document.getElementById("pu-styles")) return;
+    const style = document.createElement("style");
+    style.id = "pu-styles";
+    style.textContent = getStyles();
+    document.head.appendChild(style);
+  }
+
+  function extractArtistsFromGraphQL(trackObj) {
+    const out = [];
+    const seen = new Set();
+    const pushArtist = (a) => {
+      const name = a?.profile?.name || a?.name;
+      if (!name || seen.has(name)) return;
+      seen.add(name);
+      out.push({ name, uri: a?.uri || "" });
+    };
+    for (const arr of [trackObj?.artists?.items, trackObj?.firstArtist?.items, trackObj?.otherArtists?.items]) {
+      if (!Array.isArray(arr)) continue;
+      for (const a of arr) pushArtist(a);
+    }
+    return out;
+  }
+
+  function extractCoverFromGraphQL(trackObj) {
+    const sources =
+      trackObj?.albumOfTrack?.coverArt?.sources ||
+      trackObj?.visualIdentity?.squareCoverImage?.image?.data?.sources ||
+      [];
+    return sources[0]?.url || "";
+  }
+
+  async function getTrackMetadata(uri) {
+    const cached = metadataCache.get(uri) || {};
+    const defs = Spicetify?.GraphQL?.Definitions;
+    const loader = Spicetify?.Platform?.GraphQLLoader;
+
+    if (loader && defs) {
+      for (const name of TRACK_DEFS) {
+        const def = defs[name];
+        if (!def) continue;
+        try {
+          const res = await loader(def, { uri });
+          const data = res?.data || res;
+          const t = data?.trackUnion || data?.track || data?.trackV2 || data?.track_v2;
+          if (!t) continue;
+          const artistObjs = extractArtistsFromGraphQL(t);
+          const artistNames = artistObjs.map((a) => a.name);
+          const merged = {
+            uri,
+            name: t.name || cached.name || "",
+            artists: artistNames.length ? artistNames : cached.artists || [],
+            artistObjects: artistObjs.length ? artistObjs : cached.artistObjects || [],
+            album: t.albumOfTrack?.name || cached.album || "",
+            albumUri: t.albumOfTrack?.uri || cached.albumUri || "",
+            durationMs: Number(t.duration?.totalMilliseconds) || cached.durationMs || 0,
+            cover: extractCoverFromGraphQL(t) || cached.cover || "",
+            saved: typeof t.saved === "boolean" ? t.saved : Boolean(cached.saved),
+            playable: t.playability ? Boolean(t.playability.playable) : cached.playable,
+          };
+          metadataCache.set(uri, merged);
+          if (typeof merged.playable === "boolean") {
+            const prev = trackCache.get(uri) || {};
+            trackCache.set(uri, { ...prev, isPlayable: merged.playable });
+          }
+          return merged;
+        } catch {}
+      }
+    }
+
+    return {
+      uri,
+      name: cached.name || "",
+      artists: cached.artists || [],
+      artistObjects: cached.artistObjects || [],
+      album: cached.album || "",
+      albumUri: cached.albumUri || "",
+      durationMs: cached.durationMs || 0,
+      cover: cached.cover || "",
+      saved: Boolean(cached.saved),
+      playable: cached.playable,
+    };
+  }
+
+  async function findPlayableSpotifyMatch(meta) {
+    if (!meta?.name) return null;
+    const defs = Spicetify?.GraphQL?.Definitions;
+    const loader = Spicetify?.Platform?.GraphQLLoader;
+    if (!defs || !loader) return null;
+
+    const searchDefName = SEARCH_DEFS.find((k) => Boolean(defs[k]));
+    if (!searchDefName) return null;
+
+    const targetTitle = normalizeText(cleanTitleForQuery(meta.name));
+    const primaryArtist = normalizeText(meta.artists?.[0] || "");
+    if (!targetTitle) return null;
+
+    const q = [cleanTitleForQuery(meta.name), meta.artists?.[0] || ""].filter(Boolean).join(" ");
+    try {
+      const res = await loader(defs[searchDefName], {
+        searchTerm: q,
+        offset: 0,
+        limit: 8,
+        numberOfTopResults: 4,
+        includeAudiobooks: false,
+        includePreReleases: false,
+        includeAuthors: false,
+        includeArtists: false,
+        includePlaylists: false,
+        includeAlbums: false,
+        includePodcasts: false,
+        includeEpisodes: false,
+        includeUsers: false,
+      });
+      const items = res?.data?.searchV2?.tracksV2?.items || [];
+      for (const entry of items) {
+        const d = entry?.item?.data;
+        if (!d?.uri || d.uri === meta.uri || !isTrackUri(d.uri)) continue;
+        if (d.playability && d.playability.playable === false) continue;
+
+        const candTitle = normalizeText(cleanTitleForQuery(d.name || ""));
+        const candArtists = (d.artists?.items || []).map((a) => normalizeText(a?.profile?.name || ""));
+        const candDur = Number(d.duration?.totalMilliseconds) || 0;
+
+        const titleMatch =
+          candTitle === targetTitle ||
+          (targetTitle.length >= 4 && (candTitle.includes(targetTitle) || targetTitle.includes(candTitle)));
+        const artistMatch =
+          !primaryArtist ||
+          candArtists.some((a) => a === primaryArtist || a.includes(primaryArtist) || primaryArtist.includes(a));
+        const durOk =
+          !meta.durationMs || !candDur || Math.abs(candDur - meta.durationMs) <= 15000;
+
+        if (titleMatch && artistMatch && durOk) {
+          return { uri: d.uri, name: d.name };
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  function extractYouTubeId(urlOrId) {
+    if (!urlOrId) return null;
+    if (/^[A-Za-z0-9_-]{11}$/.test(urlOrId)) return urlOrId;
+    const m = String(urlOrId).match(/(?:v=|\/embed\/|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+    return m ? m[1] : null;
+  }
+
+  async function fetchJsonWithTimeout(url, timeoutMs = 4500) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function searchPiped(baseUrl, query) {
+    const data = await fetchJsonWithTimeout(
+      `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=videos`
+    );
+    const items = Array.isArray(data?.items) ? data.items : [];
+    return items
+      .map((it) => {
+        const videoId = extractYouTubeId(it.url);
+        if (!videoId) return null;
+        return {
+          videoId,
+          title: it.title || "",
+          channel: it.uploaderName || "",
+          verified: Boolean(it.uploaderVerified),
+          duration: Number(it.duration) || 0,
+          views: Number(it.views) || 0,
+        };
+      })
+      .filter(Boolean);
+  }
+
+  async function searchInvidious(baseUrl, query) {
+    const data = await fetchJsonWithTimeout(
+      `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`
+    );
+    const items = Array.isArray(data) ? data : [];
+    return items
+      .map((it) => {
+        const videoId = extractYouTubeId(it.videoId);
+        if (!videoId) return null;
+        return {
+          videoId,
+          title: it.title || "",
+          channel: it.author || "",
+          verified: Boolean(it.authorVerified),
+          duration: Number(it.lengthSeconds) || 0,
+          views: Number(it.viewCount) || 0,
+        };
+      })
+      .filter(Boolean);
+  }
+
+  function scoreYouTubeCandidate(cand, meta) {
+    const normCandTitle = normalizeText(cand.title);
+    const normChannel = normalizeText(cand.channel);
+    const combined = `${normCandTitle} ${normChannel}`;
+    const targetTitle = normalizeText(cleanTitleForQuery(meta.name));
+    const spacelessCandTitle = normCandTitle.replace(/\s+/g, "");
+    const spacelessTargetTitle = targetTitle.replace(/\s+/g, "");
+    const normArtists = (meta.artists || []).map(normalizeText).filter(Boolean);
+    const primaryArtist = normArtists[0] || "";
+    const targetDurSec = meta.durationMs ? Math.round(meta.durationMs / 1000) : 0;
+
+    let score = 0;
+
+    if (cand.duration <= 0) score -= 250;
+    else if (cand.duration < 45) score -= 180;
+    else if (targetDurSec > 0 && targetDurSec < 480 && cand.duration > 900) score -= 140;
+
+    if (targetTitle) {
+      if (normCandTitle === targetTitle) score += 80;
+      else if (
+        normCandTitle.includes(targetTitle) ||
+        (spacelessTargetTitle.length >= 4 && spacelessCandTitle.includes(spacelessTargetTitle))
+      ) {
+        score += 65;
+      } else {
+        const words = targetTitle.split(" ").filter((w) => w.length >= 2);
+        const hits = words.filter(
+          (w) => normCandTitle.includes(w) || spacelessCandTitle.includes(w)
+        ).length;
+        if (words.length) score += Math.round((hits / words.length) * 45);
+        if (hits === 0) score -= 90;
+      }
+    }
+
+    if (primaryArtist) {
+      if (normChannel === primaryArtist || normChannel === `${primaryArtist}vevo` || normChannel === `${primaryArtist} topic`) {
+        score += 95;
+      } else if (normChannel.includes(primaryArtist)) {
+        score += 65;
+      } else if (normCandTitle.includes(primaryArtist)) {
+        score += 35;
+      } else {
+        score -= 35;
+      }
+    }
+
+    for (const extra of normArtists.slice(1, 3)) {
+      if (combined.includes(extra)) score += 12;
+    }
+
+    if (cand.verified) score += 20;
+    if (/\bvevo\b/i.test(cand.channel) || /- topic$/i.test(cand.channel)) score += 35;
+
+    for (const marker of POSITIVE_MARKERS) {
+      if (normCandTitle.includes(marker) || normChannel.includes(marker)) {
+        score += marker.includes("official") || marker.includes("officiel") ? 30 : 14;
+        break;
+      }
+    }
+
+    for (const bad of PENALTY_MARKERS) {
+      const inOriginal = targetTitle.includes(bad);
+      if (!inOriginal && normCandTitle.includes(bad)) {
+        score -= 65;
+      }
+    }
+
+    if (targetDurSec > 0 && cand.duration > 0) {
+      const diff = Math.abs(cand.duration - targetDurSec);
+      if (diff <= 6) score += 35;
+      else if (diff <= 22) score += 20;
+      else if (diff <= 45) score += 5;
+      else if (diff > 120) score -= 45;
+    }
+
+    if (cand.views > 0) {
+      score += Math.min(20, Math.round(Math.log10(cand.views + 1) * 3));
+    }
+
+    return score;
+  }
+
+  async function findYouTubeCandidates(meta) {
+    if (ytCandidateCache.has(meta.uri)) {
+      return ytCandidateCache.get(meta.uri);
+    }
+    const cleanTitle = cleanTitleForQuery(meta.name);
+    const artistsText = (meta.artists || []).slice(0, 2).join(" ");
+    const query = [artistsText, cleanTitle].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+    if (!query) return [];
+
+    const tasks = [
+      ...PIPED_INSTANCES.map((u) => () => searchPiped(u, query)),
+      ...INVIDIOUS_INSTANCES.map((u) => () => searchInvidious(u, query)),
+    ];
+
+    const byId = new Map();
+    for (let i = 0; i < tasks.length; i += 2) {
+      const batch = tasks.slice(i, i + 2).map((fn) => fn().catch(() => []));
+      const results = await Promise.all(batch);
+      for (const list of results) {
+        for (const item of list) {
+          if (!byId.has(item.videoId)) {
+            byId.set(item.videoId, item);
+          }
+        }
+      }
+      if (byId.size >= 5) break;
+    }
+
+    const ranked = Array.from(byId.values())
+      .map((cand) => ({ ...cand, score: scoreYouTubeCandidate(cand, meta) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6);
+
+    if (ranked.length) ytCandidateCache.set(meta.uri, ranked);
+    return ranked;
+  }
+
+  function readRowFiberInfo(row) {
+    const targets = [row.firstElementChild, row].filter(Boolean);
+    for (const el of targets) {
+      const key = Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
+      if (!key) continue;
+      let node = el[key];
+      for (let depth = 0; depth < 12 && node; depth++) {
+        const p = node.memoizedProps;
+        if (p && typeof p.uri === "string" && isTrackUri(p.uri)) {
+          return {
+            uri: p.uri,
+            isPlayable: typeof p.isPlayable === "boolean" ? p.isPlayable : null,
+            contextUri: typeof p.contextUri === "string" ? p.contextUri : null,
+            index: typeof p.index === "number" ? p.index : null,
+          };
+        }
+        node = node.return;
+      }
+    }
+    return null;
+  }
+
+  function extractDomTrackFallback(row) {
+    const titleEl = row.querySelector(
+      '.main-trackList-rowMainContentTitle, .main-trackList-rowMainContent > div:first-child, [data-testid="internal-track-link"], [class*="rowTitle"], [class*="standalone-ellipsis"]'
+    );
+    const artistObjects = Array.from(row.querySelectorAll('a[href^="/artist/"]'))
+      .map((a) => {
+        const name = a.textContent?.trim();
+        const id = a.getAttribute("href")?.split("/").pop();
+        return name ? { name, uri: id ? `spotify:artist:${id}` : "" } : null;
+      })
+      .filter(Boolean);
+    const img = row.querySelector("img");
+    const addBtn = row.querySelector(".main-trackList-rowAddToPlaylistButton");
+    const saved = addBtn?.getAttribute("aria-checked") === "true";
+    return {
+      name: titleEl?.textContent?.trim() || "",
+      artists: artistObjects.map((a) => a.name),
+      artistObjects,
+      cover: img?.src || "",
+      saved,
+    };
+  }
+
+  function decorateRow(row) {
+    if (!row || !row.closest("main")) return;
+    if (row.className?.includes("trackListHeaderRow")) return;
+
+    const marker = row.querySelector(".main-trackList-rowMarker");
+    const rowIdxAttr = Number(row.getAttribute("aria-rowindex"));
+    if (marker && Number.isFinite(rowIdxAttr) && rowIdxAttr >= 2) {
+      marker.dataset.puRowNum = String(rowIdxAttr - 1);
+    }
+
+    const fiber = readRowFiberInfo(row);
+    const playBtn = row.querySelector("button.main-trackList-rowImagePlayButton");
+    const unavailableLabel = playBtn && /unavailable|not available/i.test(playBtn.getAttribute("aria-label") || "");
+    const uri = fiber?.uri || row.dataset.puUri;
+
+    if (uri && fiber) {
+      const isPlayable = fiber.isPlayable;
+      if (typeof isPlayable === "boolean") {
+        trackCache.set(uri, {
+          isPlayable,
+          contextUri: fiber.contextUri,
+          index: fiber.index,
+        });
+      }
+      const domMeta = extractDomTrackFallback(row);
+      if (domMeta.name || domMeta.artists.length) {
+        const prev = metadataCache.get(uri) || {};
+        metadataCache.set(uri, {
+          ...prev,
+          uri,
+          name: prev.name || domMeta.name,
+          artists: prev.artists?.length ? prev.artists : domMeta.artists,
+          artistObjects: prev.artistObjects?.length ? prev.artistObjects : domMeta.artistObjects,
+          cover: prev.cover || domMeta.cover,
+          saved: typeof prev.saved === "boolean" ? prev.saved : domMeta.saved,
+          playable: isPlayable !== null ? isPlayable : prev.playable,
+        });
+      }
+    }
+
+    const isUnplayable = (fiber && fiber.isPlayable === false) || unavailableLabel;
+    if (!isUnplayable || !uri) {
+      if (row.dataset.puUnplayable) {
+        delete row.dataset.puUnplayable;
+        delete row.dataset.puUri;
+        delete row.dataset.puContext;
+        delete row.dataset.puIndex;
+        delete row.dataset.puActiveRow;
+        delete row.dataset.puPlaying;
+      }
+      row.querySelector(".pu-row-sign")?.remove();
+      return;
+    }
+
+    row.dataset.puUnplayable = "true";
+    row.dataset.puUri = uri;
+    if (fiber?.contextUri) row.dataset.puContext = fiber.contextUri;
+    if (fiber && typeof fiber.index === "number") row.dataset.puIndex = String(fiber.index);
+
+    if (playBtn) {
+      const songTitle = metadataCache.get(uri)?.name || "track";
+      playBtn.setAttribute("title", `Play ${songTitle}`);
+    }
+
+    // Add a clean subtle icon badge in rowSectionEnd (or rowMainContent fallback) so unavailable rows are clearly marked
+    if (!row.querySelector(".pu-row-sign")) {
+      const endSection = row.querySelector(".main-trackList-rowSectionEnd");
+      const mainContent = row.querySelector(".main-trackList-rowMainContent");
+      const targetContainer = endSection || mainContent;
+      if (targetContainer) {
+        const sign = document.createElement("button");
+        sign.type = "button";
+        sign.className = "pu-unavail-sign pu-row-sign";
+        sign.title = "Unavailable on Spotify • Playable via Play Unavailable";
+        sign.setAttribute("aria-label", "Play unavailable song");
+        sign.innerHTML = ICON_UNAVAIL_SIGN;
+        if (endSection) {
+          const durEl = endSection.querySelector(".main-trackList-duration");
+          if (durEl) endSection.insertBefore(sign, durEl);
+          else endSection.insertBefore(sign, endSection.firstChild);
+        } else {
+          targetContainer.appendChild(sign);
+        }
+      }
+    }
+  }
+
+  function getActiveQueueState() {
+    if (activeSession) {
+      return {
+        contextUri: activeSession.contextUri,
+        uri: activeSession.meta.uri,
+        index: activeSession.index,
+      };
+    }
+    const d = Spicetify?.Player?.data;
+    const uri = d?.item?.uri;
+    const ctxUri = d?.context?.uri || null;
+    if (!uri || !ctxUri || d?.shuffle) return null;
+    const idx =
+      typeof d?.index?.itemIndex === "number"
+        ? d.index.itemIndex
+        : lastNativeTrack?.uri === uri && lastNativeTrack?.contextUri === ctxUri
+        ? lastNativeTrack.index
+        : null;
+    return { contextUri: ctxUri, uri, index: idx };
+  }
+
+  function createQueueRowElement(item, isNowPlaying = false) {
+    const li = document.createElement("li");
+    li.className = isNowPlaying ? "pu-queue-nowplaying" : "pu-queue-next-item";
+    li.dataset.puUri = item.uri;
+    if (typeof item.index === "number") li.dataset.puIndex = String(item.index);
+    li.innerHTML = `
+      <img class="pu-qn-cover" alt="" />
+      <div class="pu-qn-info">
+        <div class="pu-qn-title-row">
+          <div class="pu-qn-title"></div>
+          <span class="pu-unavail-sign" title="Unavailable on Spotify • Playable via Play Unavailable">${ICON_UNAVAIL_SIGN}</span>
+        </div>
+        <div class="pu-qn-artist"></div>
+      </div>
+    `;
+    li.querySelector(".pu-qn-cover").src = item.cover || "";
+    li.querySelector(".pu-qn-title").textContent = item.name || "Unknown Track";
+    li.querySelector(".pu-qn-artist").textContent =
+      (Array.isArray(item.artists) ? item.artists.join(", ") : "") || "Unknown Artist";
+    return li;
+  }
+
+  function findListAfterHeading(root, pattern) {
+    const headings = Array.from(root.querySelectorAll("h2, h3"));
+    const h = headings.find((el) => pattern.test(el.textContent?.trim() || ""));
+    if (!h) return null;
+    let cur = h;
+    while (cur && cur !== root) {
+      const siblingUl = cur.nextElementSibling?.tagName === "UL"
+        ? cur.nextElementSibling
+        : cur.nextElementSibling?.querySelector?.("ul");
+      if (siblingUl) return siblingUl;
+      const innerUl = cur.parentElement?.querySelector?.("ul");
+      if (innerUl && cur.compareDocumentPosition(innerUl) & Node.DOCUMENT_POSITION_FOLLOWING) {
+        return innerUl;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  /**
+   * Keep Queue "Now playing" and "Next from: ..." accurate, splicing in upcoming unavailable tracks
+   * that Spotify normally omits from Next Up.
+   */
+  function syncQueuePanel() {
+    const queueRoot = document.querySelector("#Desktop_PanelContainer_Id, .Root__right-sidebar");
+    if (!queueRoot) return;
+
+    isMutatingDom = true;
+    try {
+      const nowUl = findListAfterHeading(queueRoot, /^now playing$/i);
+
+      // 1. Sync "Now playing"
+      if (!activeSession) {
+        queueRoot.querySelectorAll(".pu-queue-nowplaying").forEach((el) => el.remove());
+        queueRoot.querySelectorAll(".pu-queue-stale-hidden").forEach((el) => {
+          el.classList.remove("pu-queue-stale-hidden");
+        });
+      } else if (nowUl) {
+        const nativeNowLi = nowUl.querySelector("li:not(.pu-queue-nowplaying)");
+        if (nativeNowLi && nativeNowLi.parentElement) {
+          nativeNowLi.classList.add("pu-queue-stale-hidden");
+          let mirror = nativeNowLi.parentElement.querySelector(".pu-queue-nowplaying");
+          if (!mirror) {
+            mirror = createQueueRowElement(activeSession.meta, true);
+            nativeNowLi.insertAdjacentElement("afterend", mirror);
+          } else {
+            mirror.querySelector(".pu-qn-cover").src = activeSession.meta.cover || "";
+            mirror.querySelector(".pu-qn-title").textContent = activeSession.meta.name || "Unknown Track";
+            mirror.querySelector(".pu-qn-artist").textContent =
+              activeSession.meta.artists?.join(", ") || "Unknown Artist";
+          }
+        }
+      }
+
+      // 2. Sync upcoming unavailable songs in "Next from: ..." / "Next up"
+      queueRoot.querySelectorAll(".pu-queue-next-item").forEach((el) => el.remove());
+
+      const nextUl = findListAfterHeading(queueRoot, /^next\b/i);
+      if (!nextUl) return;
+
+      const qState = getActiveQueueState();
+      if (!qState?.contextUri) return;
+      const ctx = contextTrackCache.get(qState.contextUri);
+      if (!ctx?.items?.length) {
+        preloadContext(qState.contextUri);
+        return;
+      }
+
+      const curPos = resolveCurrentPosition(ctx.items, qState.uri, qState.index);
+      if (curPos < 0) return;
+
+      const upcoming = ctx.items.slice(curPos + 1, curPos + 30);
+      const nativeNextLis = Array.from(
+        nextUl.querySelectorAll("li:not(.pu-queue-next-item):not(.pu-queue-nowplaying)")
+      );
+      if (!nativeNextLis.length) return;
+
+      let nativeCursor = 0;
+      const pendingUnavailable = [];
+
+      for (const item of upcoming) {
+        if (item.isPlayable === false) {
+          pendingUnavailable.push(item);
+          continue;
+        }
+
+        const normItemName = normalizeText(item.name);
+        let matchIdx = -1;
+        for (let j = nativeCursor; j < Math.min(nativeNextLis.length, nativeCursor + 4); j++) {
+          const liText = normalizeText(nativeNextLis[j].textContent || "");
+          if (normItemName && liText.includes(normItemName)) {
+            matchIdx = j;
+            break;
+          }
+        }
+
+        if (matchIdx >= 0) {
+          const anchorLi = nativeNextLis[matchIdx];
+          const container = anchorLi.parentElement;
+          if (container) {
+            for (const unavail of pendingUnavailable) {
+              const itemEl = createQueueRowElement(unavail, false);
+              itemEl.dataset.puContext = qState.contextUri;
+              container.insertBefore(itemEl, anchorLi);
+            }
+          }
+          pendingUnavailable.length = 0;
+          nativeCursor = matchIdx + 1;
+        }
+      }
+
+      if (pendingUnavailable.length && nativeCursor === nativeNextLis.length) {
+        const lastParent = nativeNextLis[nativeNextLis.length - 1]?.parentElement || nextUl;
+        for (const unavail of pendingUnavailable) {
+          const itemEl = createQueueRowElement(unavail, false);
+          itemEl.dataset.puContext = qState.contextUri;
+          lastParent.appendChild(itemEl);
+        }
+      }
+    } catch {} finally {
+      setTimeout(() => {
+        isMutatingDom = false;
+      }, 20);
+    }
+  }
+
+  function scanVisibleRows() {
+    const rows = document.querySelectorAll('main [role="row"][aria-rowindex]');
+    for (const row of rows) {
+      decorateRow(row);
+    }
+    refreshRowActiveStates();
+    syncQueuePanel();
+  }
+
+  function refreshRowActiveStates() {
+    const activeUri = activeSession?.meta?.uri || "";
+    const activeIdx = typeof activeSession?.index === "number" ? String(activeSession.index) : null;
+    const rows = document.querySelectorAll('main [role="row"][data-pu-unplayable="true"]');
+    for (const row of rows) {
+      const sameUri = Boolean(activeUri && row.dataset.puUri === activeUri);
+      const sameIdx = !activeIdx || !row.dataset.puIndex || row.dataset.puIndex === activeIdx;
+      const isActive = sameUri && sameIdx;
+      if (isActive) {
+        row.dataset.puActiveRow = "true";
+        row.dataset.puPlaying = ytPlaying ? "true" : "false";
+      } else {
+        delete row.dataset.puActiveRow;
+        delete row.dataset.puPlaying;
+      }
+    }
+  }
+
+  function postYtCommand(func, args = []) {
+    if (!ytFrame?.contentWindow) return;
+    try {
+      ytFrame.contentWindow.postMessage(
+        JSON.stringify({ event: "command", func, args }),
+        "*"
+      );
+    } catch {}
+  }
+
+  function syncSpotifyVolumeToYt(force = false) {
+    if (!ytFrame || !activeSession) return;
+    let vol = 85;
+    let muted = false;
+    try {
+      const v = Spicetify?.Player?.getVolume?.();
+      if (typeof v === "number" && Number.isFinite(v)) vol = Math.round(v * 100);
+      muted = Boolean(Spicetify?.Player?.getMute?.());
+    } catch {}
+
+    if (force || muted !== lastMuted) {
+      lastMuted = muted;
+      postYtCommand(muted || vol === 0 ? "mute" : "unMute");
+    }
+    if (force || vol !== lastVolume) {
+      lastVolume = vol;
+      postYtCommand("setVolume", [vol]);
+    }
+  }
+
+  function renderArtistLinks(container, meta) {
+    const objs = meta.artistObjects?.length
+      ? meta.artistObjects
+      : (meta.artists || []).map((name) => ({ name, uri: "" }));
+    if (!objs.length) {
+      container.textContent = "Unknown Artist";
+      return;
+    }
+    container.innerHTML = objs
+      .map((a) => {
+        if (a.uri?.startsWith("spotify:artist:")) {
+          const id = a.uri.split(":").pop();
+          return `<a href="/artist/${escapeHtml(id)}" data-pu-artist="${escapeHtml(id)}">${escapeHtml(a.name)}</a>`;
+        }
+        return `<span>${escapeHtml(a.name)}</span>`;
+      })
+      .join(", ");
+  }
+
+  function updateSaveButtonUi(saved) {
+    if (!barMirrors) return;
+    barMirrors.saveBtn.innerHTML = saved ? ICON_SAVED_SVG : ICON_UNSAVED_SVG;
+    barMirrors.saveBtn.setAttribute("aria-checked", saved ? "true" : "false");
+    barMirrors.saveBtn.setAttribute("title", saved ? "Remove from Liked Songs" : "Save to Liked Songs");
+  }
+
+  function ensurePlaybarMirrors() {
+    const bar = document.querySelector('[data-testid="now-playing-bar"]');
+    if (!bar) return null;
+
+    const leftSlot = bar.querySelector(".main-nowPlayingBar-left");
+    const genControls = bar.querySelector('[data-testid="general-controls"]');
+    const playPauseNative = bar.querySelector('[data-testid="control-button-playpause"]');
+    const posNative = bar.querySelector('[data-testid="playback-position"]:not(.pu-mirror-pos)');
+    const durNative = bar.querySelector('[data-testid="playback-duration"]:not(.pu-mirror-dur)');
+    const progWrap = bar.querySelector('[data-testid="playback-progressbar"]');
+
+    if (!leftSlot || !genControls || !playPauseNative || !posNative || !durNative || !progWrap) {
+      return null;
+    }
+
+    if (
+      barMirrors &&
+      leftSlot.contains(barMirrors.leftRoot) &&
+      genControls.contains(barMirrors.playBtn) &&
+      progWrap.contains(barMirrors.progBar)
+    ) {
+      return barMirrors;
+    }
+
+    barMirrors?.leftRoot?.remove();
+    barMirrors?.playBtn?.remove();
+    barMirrors?.posEl?.remove();
+    barMirrors?.durEl?.remove();
+    barMirrors?.progBar?.remove();
+
+    const leftRoot = document.createElement("div");
+    leftRoot.className = "pu-mirror-left";
+    leftRoot.innerHTML = `
+      <img class="pu-ml-cover" alt="" />
+      <div class="pu-ml-info">
+        <div class="pu-ml-title-row">
+          <a class="pu-ml-title" href="#"></a>
+          <span class="pu-unavail-sign" title="Unavailable on Spotify • Playing via Play Unavailable">${ICON_UNAVAIL_SIGN}</span>
+        </div>
+        <div class="pu-ml-artists"></div>
+      </div>
+      <button type="button" class="pu-ml-save-btn" aria-label="Save to Liked Songs">${ICON_UNSAVED_SVG}</button>
+    `;
+    leftSlot.appendChild(leftRoot);
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "pu-mirror-play";
+    playBtn.setAttribute("aria-label", "Play");
+    playBtn.innerHTML = ICON_PLAY_SVG;
+    playPauseNative.insertAdjacentElement("afterend", playBtn);
+
+    const posEl = document.createElement("div");
+    posEl.className = "pu-mirror-pos";
+    posEl.textContent = "0:00";
+    posNative.insertAdjacentElement("afterend", posEl);
+
+    const durEl = document.createElement("div");
+    durEl.className = "pu-mirror-dur";
+    durEl.textContent = "0:00";
+    durNative.insertAdjacentElement("afterend", durEl);
+
+    const progBar = document.createElement("div");
+    progBar.className = "pu-mirror-bar";
+    progBar.setAttribute("role", "slider");
+    progBar.setAttribute("aria-label", "Change progress");
+    progBar.innerHTML = `<div class="pu-mb-track"><div class="pu-mb-fill"><div class="pu-mb-thumb"></div></div></div>`;
+    progWrap.appendChild(progBar);
+
+    const coverEl = leftRoot.querySelector(".pu-ml-cover");
+    const titleEl = leftRoot.querySelector(".pu-ml-title");
+    const artistsEl = leftRoot.querySelector(".pu-ml-artists");
+    const saveBtn = leftRoot.querySelector(".pu-ml-save-btn");
+
+    const openTrackEntity = (e) => {
+      e.preventDefault();
+      const albumUri = activeSession?.meta?.albumUri;
+      const trackUri = activeSession?.meta?.uri;
+      if (albumUri?.startsWith("spotify:album:")) {
+        Spicetify?.Platform?.History?.push?.(`/album/${albumUri.split(":").pop()}`);
+      } else if (trackUri) {
+        Spicetify?.Platform?.History?.push?.(`/track/${trackUri.split(":").pop()}`);
+      }
+    };
+
+    coverEl.addEventListener("click", openTrackEntity);
+    titleEl.addEventListener("click", openTrackEntity);
+
+    artistsEl.addEventListener("click", (e) => {
+      const a = e.target?.closest?.("a[data-pu-artist]");
+      if (!a) return;
+      e.preventDefault();
+      Spicetify?.Platform?.History?.push?.(`/artist/${a.dataset.puArtist}`);
+    });
+
+    saveBtn.addEventListener("click", async () => {
+      const uri = activeSession?.meta?.uri;
+      if (!uri || !Spicetify?.Platform?.LibraryAPI) return;
+      const nextSaved = !activeSession.meta.saved;
+      activeSession.meta.saved = nextSaved;
+      updateSaveButtonUi(nextSaved);
+      try {
+        if (nextSaved) await Spicetify.Platform.LibraryAPI.add({ uris: [uri] });
+        else await Spicetify.Platform.LibraryAPI.remove({ uris: [uri] });
+      } catch {}
+    });
+
+    playBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePlayPause();
+    });
+
+    const progFill = progBar.querySelector(".pu-mb-fill");
+    const seekFromPointer = (clientX) => {
+      if (!ytDuration) return;
+      const rect = progBar.getBoundingClientRect();
+      if (!rect.width) return;
+      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const targetSec = ratio * ytDuration;
+      ytCurrentTime = targetSec;
+      updateProgressUi();
+      postYtCommand("seekTo", [targetSec, true]);
+    };
+
+    progBar.addEventListener("pointerdown", (e) => {
+      isSeeking = true;
+      seekFromPointer(e.clientX);
+      const onMove = (ev) => seekFromPointer(ev.clientX);
+      const onUp = () => {
+        isSeeking = false;
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+
+    barMirrors = {
+      leftRoot,
+      cover: coverEl,
+      title: titleEl,
+      artists: artistsEl,
+      saveBtn,
+      playBtn,
+      posEl,
+      durEl,
+      progBar,
+      progFill,
+    };
+    return barMirrors;
+  }
+
+  function ensureYtHost() {
+    if (ytHost && document.body.contains(ytHost)) return ytHost;
+    ytHost = document.createElement("div");
+    ytHost.className = "pu-yt-host";
+    document.body.appendChild(ytHost);
+    return ytHost;
+  }
+
+  function updateProgressUi() {
+    if (!barMirrors) return;
+    barMirrors.posEl.textContent = formatSeconds(ytCurrentTime);
+    barMirrors.durEl.textContent = formatSeconds(ytDuration);
+    const pct = ytDuration > 0 ? Math.min(100, Math.max(0, (ytCurrentTime / ytDuration) * 100)) : 0;
+    barMirrors.progFill.style.width = `${pct.toFixed(2)}%`;
+  }
+
+  function updatePlayButtonUi() {
+    if (!barMirrors) return;
+    barMirrors.playBtn.innerHTML = ytPlaying ? ICON_PAUSE_SVG : ICON_PLAY_SVG;
+    barMirrors.playBtn.setAttribute("aria-label", ytPlaying ? "Pause" : "Play");
+  }
+
+  function stopPlayback() {
+    clearTimeout(readyRetryTimer);
+    clearTimeout(errorFallbackTimer);
+    clearInterval(volumeSyncTimer);
+    volumeSyncTimer = null;
+    if (ytFrame) {
+      ytFrame.remove();
+      ytFrame = null;
+    }
+    ytReady = false;
+    ytPlaying = false;
+    ytCurrentTime = 0;
+    ytDuration = 0;
+    activeSession = null;
+    document.body.classList.remove("pu-active-bar");
+    refreshRowActiveStates();
+    syncQueuePanel();
+  }
+
+  function pauseNativeSpotify() {
+    try {
+      if (Spicetify?.Player?.isPlaying?.()) {
+        Spicetify.Player.pause();
+      }
+    } catch {}
+  }
+
+  function togglePlayPause() {
+    if (!ytFrame || !activeSession) return;
+    if (ytPlaying) {
+      ytPlaying = false;
+      updatePlayButtonUi();
+      refreshRowActiveStates();
+      postYtCommand("pauseVideo");
+    } else {
+      pauseNativeSpotify();
+      ytPlaying = true;
+      updatePlayButtonUi();
+      refreshRowActiveStates();
+      postYtCommand("playVideo");
+    }
+  }
+
+  function loadYouTubeCandidate(cand) {
+    const mirrors = ensurePlaybarMirrors();
+    const host = ensureYtHost();
+    clearTimeout(readyRetryTimer);
+    clearTimeout(errorFallbackTimer);
+    if (ytFrame) {
+      ytFrame.remove();
+      ytFrame = null;
+    }
+
+    ytReady = false;
+    ytPlaying = true;
+    ytCurrentTime = 0;
+    ytDuration = Number(cand.duration) || Math.round((activeSession?.meta?.durationMs || 0) / 1000);
+    lastVolume = -1;
+    lastMuted = null;
+
+    if (mirrors) {
+      updateProgressUi();
+      updatePlayButtonUi();
+    }
+    refreshRowActiveStates();
+
+    const id = ++msgSeq;
+    const ifr = document.createElement("iframe");
+    ifr.allow = "autoplay; encrypted-media";
+    ifr.referrerPolicy = "strict-origin-when-cross-origin";
+    ifr.src =
+      `https://www.youtube.com/embed/${encodeURIComponent(cand.videoId)}` +
+      `?autoplay=1&enablejsapi=1&playsinline=1&rel=0&origin=${encodeURIComponent(location.origin)}`;
+
+    const sendListen = () => {
+      try {
+        ifr.contentWindow?.postMessage(
+          JSON.stringify({ event: "listening", id, channel: "widget" }),
+          "*"
+        );
+      } catch {}
+    };
+
+    ifr.addEventListener("load", () => {
+      sendListen();
+      readyRetryTimer = setTimeout(() => {
+        if (!ytReady) sendListen();
+      }, 400);
+    });
+
+    host.appendChild(ifr);
+    ytFrame = ifr;
+
+    clearInterval(volumeSyncTimer);
+    volumeSyncTimer = setInterval(() => syncSpotifyVolumeToYt(false), 250);
+  }
+
+  function switchCandidate(delta) {
+    if (!activeSession?.candidates?.length) return;
+    const next = activeSession.candIndex + delta;
+    if (next < 0 || next >= activeSession.candidates.length) return;
+    activeSession.candIndex = next;
+    pauseNativeSpotify();
+    loadYouTubeCandidate(activeSession.candidates[next]);
+  }
+
+  function handleYouTubeMessage(ev) {
+    if (!ev.origin?.includes("youtube")) return;
+    if (!activeSession || !ytFrame || ev.source !== ytFrame.contentWindow) return;
+
+    let msg;
+    try {
+      msg = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.event === "onReady") {
+      ytReady = true;
+      clearTimeout(readyRetryTimer);
+      syncSpotifyVolumeToYt(true);
+      postYtCommand("playVideo");
+      return;
+    }
+
+    if (msg.event === "onError" || (msg.event === "infoDelivery" && msg.info?.errorCode)) {
+      const nextIdx = activeSession.candIndex + 1;
+      if (nextIdx < activeSession.candidates.length) {
+        clearTimeout(errorFallbackTimer);
+        errorFallbackTimer = setTimeout(() => switchCandidate(1), 250);
+      } else {
+        notify("Could not play unavailable track.", true);
+        stopPlayback();
+      }
+      return;
+    }
+
+    const applyPlayerState = (st) => {
+      if (st === 1) {
+        ytPlaying = true;
+        pauseNativeSpotify();
+      } else if (st === 2) {
+        ytPlaying = false;
+      } else if (st === 3) {
+        ytPlaying = true;
+      } else if (st === 0 && activeSession) {
+        const repeatMode = Number(Spicetify?.Player?.getRepeat?.()) || 0;
+        if (repeatMode === 2) {
+          ytCurrentTime = 0;
+          ytPlaying = true;
+          updateProgressUi();
+          updatePlayButtonUi();
+          postYtCommand("seekTo", [0, true]);
+          postYtCommand("playVideo");
+          return;
+        }
+        void stepContextTrack(1, true);
+        return;
+      }
+      updatePlayButtonUi();
+      refreshRowActiveStates();
+    };
+
+    if (msg.event === "onStateChange" && typeof msg.info === "number") {
+      applyPlayerState(msg.info);
+      return;
+    }
+
+    const info = msg.info;
+    if (!info || typeof info !== "object") return;
+
+    if (typeof info.playerState === "number") {
+      applyPlayerState(info.playerState);
+    }
+
+    if (typeof info.duration === "number" && info.duration > 0) {
+      ytDuration = info.duration;
+      if (!isSeeking) updateProgressUi();
+    }
+
+    if (typeof info.currentTime === "number") {
+      const advancing = info.currentTime > ytCurrentTime + 0.05;
+      ytCurrentTime = info.currentTime;
+      if (advancing && !ytPlaying) {
+        applyPlayerState(1);
+      }
+      if (!isSeeking) updateProgressUi();
+    }
+  }
+
+  /**
+   * Retrieve all ordered tracks for playlists (full list), Liked Songs (paginated), or albums.
+   */
+  async function getContextTracks(contextUri, _approxIndex, forceRefresh = false) {
+    if (!contextUri) return null;
+    if (!forceRefresh && contextTrackCache.has(contextUri)) {
+      const cached = contextTrackCache.get(contextUri);
+      if (cached?.items?.length) return cached;
+    }
+    try {
+      if (contextUri.startsWith("spotify:playlist:")) {
+        const res = await Spicetify.Platform.PlaylistAPI.getContents(contextUri, { offset: 0, limit: 1000 });
+        const items = (res?.items || []).map((it, idx) => ({
+          uri: it.uri,
+          index: idx,
+          isPlayable: it.isPlayable !== false,
+          name: it.name || "",
+          artists: (it.artists || []).map((a) => a.name).filter(Boolean),
+          artistObjects: (it.artists || []).map((a) => ({ name: a.name, uri: a.uri || "" })).filter((a) => a.name),
+          albumUri: it.album?.uri || "",
+          durationMs: Number(it.duration?.milliseconds) || 0,
+          cover: it.album?.images?.[0]?.url || "",
+        }));
+        const out = { baseIndex: 0, items };
+        contextTrackCache.set(contextUri, out);
+        return out;
+      }
+
+      if (contextUri.startsWith("spotify:collection")) {
+        const all = [];
+        let offset = 0;
+        const pageSize = 200;
+        while (offset < 2000) {
+          const res = await Spicetify.Platform.LibraryAPI.getTracks({ offset, limit: pageSize });
+          const batch = res?.items || [];
+          for (let i = 0; i < batch.length; i++) {
+            const it = batch[i];
+            all.push({
+              uri: it.uri,
+              index: offset + i,
+              isPlayable: it.isPlayable !== false,
+              name: it.name || "",
+              artists: (it.artists || []).map((a) => a.name).filter(Boolean),
+              artistObjects: (it.artists || []).map((a) => ({ name: a.name, uri: a.uri || "" })).filter((a) => a.name),
+              albumUri: it.album?.uri || "",
+              durationMs: Number(it.duration?.milliseconds) || 0,
+              cover: it.album?.images?.[0]?.url || "",
+              saved: true,
+            });
+          }
+          offset += batch.length;
+          if (!batch.length || offset >= (res?.totalLength || 0) || batch.length < pageSize) break;
+        }
+        const out = { baseIndex: 0, items: all };
+        contextTrackCache.set(contextUri, out);
+        return out;
+      }
+
+      if (contextUri.startsWith("spotify:album:")) {
+        const def = Spicetify.GraphQL?.Definitions?.getAlbum;
+        if (def) {
+          const res = await Spicetify.Platform.GraphQLLoader(def, {
+            uri: contextUri,
+            locale: "",
+            offset: 0,
+            limit: 500,
+          });
+          const raw = res?.data?.albumUnion?.tracksV2?.items || [];
+          const cover = res?.data?.albumUnion?.coverArt?.sources?.[0]?.url || "";
+          const items = raw.map((entry, idx) => {
+            const t = entry?.track || {};
+            const artistObjs = (t.artists?.items || [])
+              .map((a) => ({ name: a?.profile?.name || "", uri: a?.uri || "" }))
+              .filter((a) => a.name);
+            return {
+              uri: t.uri,
+              index: idx,
+              isPlayable: t.playability ? t.playability.playable !== false : true,
+              name: t.name || "",
+              artists: artistObjs.map((a) => a.name),
+              artistObjects: artistObjs,
+              albumUri: contextUri,
+              durationMs: Number(t.duration?.totalMilliseconds) || 0,
+              cover,
+            };
+          });
+          const out = { baseIndex: 0, items };
+          contextTrackCache.set(contextUri, out);
+          return out;
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  function resolveCurrentPosition(items, uri, preferredIndex) {
+    if (!Array.isArray(items) || !uri) return -1;
+    if (typeof preferredIndex === "number") {
+      const exact = items.findIndex((it) => it.index === preferredIndex && it.uri === uri);
+      if (exact >= 0) return exact;
+    }
+    return items.findIndex((it) => it.uri === uri);
+  }
+
+  function preloadContext(contextUri) {
+    if (!contextUri) return;
+    if (
+      contextUri.startsWith("spotify:playlist:") ||
+      contextUri.startsWith("spotify:album:") ||
+      contextUri.startsWith("spotify:collection")
+    ) {
+      void getContextTracks(contextUri, 0, false).then(() => syncQueuePanel());
+    }
+  }
+
+  function inferContextForUri(uri) {
+    const domRow = document.querySelector(`main [role="row"][data-pu-uri="${uri}"]`);
+    if (domRow) {
+      const ctxUri = domRow.dataset.puContext || null;
+      const idx = domRow.dataset.puIndex !== undefined ? Number(domRow.dataset.puIndex) : null;
+      if (ctxUri) return { contextUri: ctxUri, index: idx };
+    }
+    const path = Spicetify?.Platform?.History?.location?.pathname || "";
+    const m = path.match(/^\/(playlist|album)\/([A-Za-z0-9]+)$/);
+    const routeCtx = m
+      ? `spotify:${m[1]}:${m[2]}`
+      : path.startsWith("/collection/tracks")
+      ? "spotify:collection:tracks"
+      : null;
+    if (routeCtx && contextTrackCache.has(routeCtx)) {
+      const idx = contextTrackCache.get(routeCtx)?.items?.find((it) => it.uri === uri)?.index ?? null;
+      return { contextUri: routeCtx, index: idx };
+    }
+    return { contextUri: trackCache.get(uri)?.contextUri || routeCtx, index: trackCache.get(uri)?.index ?? null };
+  }
+
+  async function playNativeInContext(trackUri, contextUri, index) {
+    stopPlayback();
+    try {
+      if (contextUri && typeof index === "number") {
+        await Spicetify.Platform.PlayerAPI.play(
+          { uri: contextUri },
+          {},
+          { skipTo: { uri: trackUri, index } }
+        );
+        return;
+      }
+    } catch {}
+    try {
+      await Spicetify.Player.playUri(trackUri);
+    } catch {}
+  }
+
+  async function stepContextTrack(delta, fromAutoEnd = false) {
+    if (!activeSession?.contextUri || typeof activeSession.index !== "number") {
+      if (fromAutoEnd) {
+        ytPlaying = false;
+        updatePlayButtonUi();
+        refreshRowActiveStates();
+      }
+      return;
+    }
+
+    const ctx = await getContextTracks(activeSession.contextUri, activeSession.index, false);
+    if (!ctx?.items?.length) return;
+
+    const pos = resolveCurrentPosition(ctx.items, activeSession.meta.uri, activeSession.index);
+    if (pos < 0) return;
+
+    let nextPos = pos + delta;
+    if (nextPos >= ctx.items.length) {
+      const repeatMode = Number(Spicetify?.Player?.getRepeat?.()) || 0;
+      if (repeatMode === 1 && ctx.items.length > 0) {
+        nextPos = 0;
+      } else {
+        if (fromAutoEnd) {
+          ytPlaying = false;
+          updatePlayButtonUi();
+          refreshRowActiveStates();
+        }
+        return;
+      }
+    } else if (nextPos < 0) {
+      return;
+    }
+
+    const nextItem = ctx.items[nextPos];
+    if (!isTrackUri(nextItem.uri)) return;
+
+    metadataCache.set(nextItem.uri, {
+      ...(metadataCache.get(nextItem.uri) || {}),
+      uri: nextItem.uri,
+      name: nextItem.name,
+      artists: nextItem.artists,
+      artistObjects: nextItem.artistObjects,
+      albumUri: nextItem.albumUri,
+      durationMs: nextItem.durationMs,
+      cover: nextItem.cover,
+      playable: nextItem.isPlayable,
+    });
+
+    if (nextItem.isPlayable) {
+      await playNativeInContext(nextItem.uri, activeSession.contextUri, nextItem.index);
+      return;
+    }
+
+    await playTrackUri(nextItem.uri, {
+      contextUri: activeSession.contextUri,
+      index: nextItem.index,
+    });
+  }
+
+  function applyImmediatePlaybarSession(meta, contextUri, index) {
+    pauseNativeSpotify();
+    const mirrors = ensurePlaybarMirrors();
+    if (!mirrors) return false;
+
+    mirrors.cover.src = meta.cover || "";
+    mirrors.title.textContent = meta.name || "Loading…";
+    renderArtistLinks(mirrors.artists, meta);
+    updateSaveButtonUi(Boolean(meta.saved));
+    document.body.classList.add("pu-active-bar");
+
+    activeSession = {
+      meta,
+      candidates: [],
+      candIndex: 0,
+      contextUri: contextUri || null,
+      index: typeof index === "number" ? index : null,
+    };
+
+    ytPlaying = true;
+    ytCurrentTime = 0;
+    ytDuration = meta.durationMs ? Math.round(meta.durationMs / 1000) : 0;
+    updateProgressUi();
+    updatePlayButtonUi();
+    refreshRowActiveStates();
+    syncQueuePanel();
+    return true;
+  }
+
+  async function playTrackUri(uri, opts = {}) {
+    if (!isTrackUri(uri)) return;
+
+    if (activeSession?.meta?.uri === uri && ytFrame && opts.allowToggle) {
+      togglePlayPause();
+      return;
+    }
+
+    const reqId = ++playRequestSeq;
+    const inferred = inferContextForUri(uri);
+    const contextUri = opts.contextUri || inferred.contextUri;
+    const index = typeof opts.index === "number" ? opts.index : inferred.index;
+
+    const cachedMeta = metadataCache.get(uri);
+    if (cachedMeta?.name) {
+      applyImmediatePlaybarSession(cachedMeta, contextUri, index);
+    }
+
+    const meta = await getTrackMetadata(uri);
+    if (reqId !== playRequestSeq) return;
+
+    if (!meta.name && !meta.artists?.length) {
+      notify("Track metadata unavailable on Spotify.", true);
+      stopPlayback();
+      return;
+    }
+
+    applyImmediatePlaybarSession(meta, contextUri, index);
+
+    const [spotifyAlt, candidates] = await Promise.all([
+      findPlayableSpotifyMatch(meta).catch(() => null),
+      findYouTubeCandidates(meta).catch(() => []),
+    ]);
+    if (reqId !== playRequestSeq) return;
+
+    if (spotifyAlt?.uri) {
+      stopPlayback();
+      try {
+        await Spicetify.Player.playUri(spotifyAlt.uri);
+        return;
+      } catch {}
+    }
+
+    if (!candidates.length) {
+      notify(`Could not find playable source for "${meta.name}".`, true);
+      stopPlayback();
+      return;
+    }
+
+    if (!activeSession || activeSession.meta.uri !== uri) return;
+    activeSession.candidates = candidates;
+    activeSession.candIndex = 0;
+    loadYouTubeCandidate(candidates[0]);
+  }
+
+  function playTrackFromRow(row) {
+    const fiber = readRowFiberInfo(row);
+    const uri = fiber?.uri || row?.dataset?.puUri;
+    if (!isTrackUri(uri)) return;
+    void playTrackUri(uri, {
+      contextUri: fiber?.contextUri || row.dataset.puContext || null,
+      index: fiber?.index ?? (row.dataset.puIndex !== undefined ? Number(row.dataset.puIndex) : null),
+      allowToggle: true,
+    });
+  }
+
+  function attachDomListeners() {
+    injectStyles();
+
+    const tryInterceptNativeSkip = (delta, e) => {
+      if (Spicetify?.Player?.data?.shuffle) return false;
+      if (delta < 0 && (Number(Spicetify?.Player?.getProgress?.()) || 0) > 5000) return false;
+      const d = Spicetify?.Player?.data;
+      const curUri = d?.item?.uri;
+      const ctxUri = d?.context?.uri;
+      if (!curUri || !ctxUri) return false;
+
+      const ctx = contextTrackCache.get(ctxUri);
+      if (!ctx?.items?.length) return false;
+
+      const prefIdx =
+        typeof d?.index?.itemIndex === "number"
+          ? d.index.itemIndex
+          : lastNativeTrack?.uri === curUri
+          ? lastNativeTrack.index
+          : null;
+      const pos = resolveCurrentPosition(ctx.items, curUri, prefIdx);
+      if (pos < 0) return false;
+
+      const target = ctx.items[pos + delta];
+      if (!target || target.isPlayable !== false || !isTrackUri(target.uri)) return false;
+
+      e.preventDefault();
+      e.stopPropagation();
+      metadataCache.set(target.uri, {
+        ...(metadataCache.get(target.uri) || {}),
+        uri: target.uri,
+        name: target.name,
+        artists: target.artists,
+        artistObjects: target.artistObjects,
+        albumUri: target.albumUri,
+        durationMs: target.durationMs,
+        cover: target.cover,
+        playable: false,
+      });
+      void playTrackUri(target.uri, { contextUri: ctxUri, index: target.index });
+      return true;
+    };
+
+    document.addEventListener(
+      "click",
+      (e) => {
+        // Click on Queue injected upcoming unavailable row
+        const queueItem = e.target?.closest?.(".pu-queue-next-item");
+        if (queueItem) {
+          lastManualActionAt = Date.now();
+          e.preventDefault();
+          e.stopPropagation();
+          const uri = queueItem.dataset.puUri;
+          const ctxUri = queueItem.dataset.puContext || null;
+          const idx = queueItem.dataset.puIndex !== undefined ? Number(queueItem.dataset.puIndex) : null;
+          if (isTrackUri(uri)) {
+            void playTrackUri(uri, { contextUri: ctxUri, index: idx });
+          }
+          return;
+        }
+
+        // Click on unavailable row's play button or subtle icon badge
+        const playBtn = e.target?.closest?.(
+          '[data-pu-unplayable="true"] .main-trackList-rowImagePlayButton, [data-pu-unplayable="true"] .pu-row-sign'
+        );
+        if (playBtn) {
+          lastManualActionAt = Date.now();
+          const row = playBtn.closest('[role="row"][data-pu-unplayable="true"]');
+          if (row) {
+            e.preventDefault();
+            e.stopPropagation();
+            playTrackFromRow(row);
+          }
+          return;
+        }
+
+        const anyRow = e.target?.closest?.('main [role="row"][aria-rowindex]');
+        if (anyRow && e.target?.closest?.(".main-trackList-rowImagePlayButton")) {
+          lastManualActionAt = Date.now();
+          const fiber = readRowFiberInfo(anyRow);
+          if (fiber?.contextUri) preloadContext(fiber.contextUri);
+          if (fiber?.uri && typeof fiber.index === "number") {
+            lastNativeTrack = {
+              uri: fiber.uri,
+              contextUri: fiber.contextUri,
+              index: fiber.index,
+              duration: 0,
+              progress: 0,
+              at: Date.now(),
+            };
+          }
+        }
+
+        const actionPlay = e.target?.closest?.('main [data-testid="action-bar-row"] .main-playButton-PlayButton button');
+        if (actionPlay) {
+          lastManualActionAt = Date.now();
+          const allRows = Array.from(
+            document.querySelectorAll('main [role="row"][aria-rowindex]:not(.main-trackList-trackListHeaderRow)')
+          );
+          if (allRows.length > 0 && allRows.every((r) => r.dataset.puUnplayable === "true")) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (activeSession?.meta?.uri === allRows[0].dataset.puUri) {
+              togglePlayPause();
+            } else {
+              playTrackFromRow(allRows[0]);
+            }
+            return;
+          }
+        }
+
+        const skipBackBtn = e.target?.closest?.('[data-testid="control-button-skip-back"]');
+        if (skipBackBtn) {
+          lastManualActionAt = Date.now();
+          if (activeSession) {
+            e.preventDefault();
+            e.stopPropagation();
+            void stepContextTrack(-1);
+          } else {
+            tryInterceptNativeSkip(-1, e);
+          }
+          return;
+        }
+
+        const skipFwdBtn = e.target?.closest?.('[data-testid="control-button-skip-forward"]');
+        if (skipFwdBtn) {
+          lastManualActionAt = Date.now();
+          if (activeSession) {
+            e.preventDefault();
+            e.stopPropagation();
+            void stepContextTrack(1);
+          } else {
+            tryInterceptNativeSkip(1, e);
+          }
+        }
+      },
+      true
+    );
+
+    document.addEventListener(
+      "dblclick",
+      (e) => {
+        const row = e.target?.closest?.('main [role="row"][aria-rowindex]');
+        if (!row) return;
+        lastManualActionAt = Date.now();
+        const fiber = readRowFiberInfo(row);
+        if (fiber?.contextUri) preloadContext(fiber.contextUri);
+        if (row.dataset.puUnplayable === "true") {
+          if (e.target.closest("a, button, input")) return;
+          e.preventDefault();
+          e.stopPropagation();
+          playTrackFromRow(row);
+        } else if (fiber?.uri && typeof fiber.index === "number") {
+          lastNativeTrack = {
+            uri: fiber.uri,
+            contextUri: fiber.contextUri,
+            index: fiber.index,
+            duration: 0,
+            progress: 0,
+            at: Date.now(),
+          };
+        }
+      },
+      true
+    );
+
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (!activeSession || e.code !== "Space") return;
+        if (e.target?.closest?.("input, textarea, select, [contenteditable='true']")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        togglePlayPause();
+      },
+      true
+    );
+
+    window.addEventListener("message", handleYouTubeMessage);
+
+    let scanTimer = null;
+    const scheduleScan = () => {
+      if (isMutatingDom || scanTimer) return;
+      scanTimer = setTimeout(() => {
+        scanTimer = null;
+        scanVisibleRows();
+      }, 90);
+    };
+
+    const observer = new MutationObserver(scheduleScan);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["aria-rowindex"],
+    });
+    document.addEventListener("scroll", scheduleScan, true);
+    scanVisibleRows();
+  }
+
+  function registerContextMenu() {
+    if (contextMenuRegistered) return;
+    if (!Spicetify?.ContextMenu?.Item) return;
+
+    new Spicetify.ContextMenu.Item(
+      "Play Unavailable Track",
+      (uris) => {
+        if (uris?.[0]) {
+          lastManualActionAt = Date.now();
+          void playTrackUri(uris[0], {});
+        }
+      },
+      (uris) => {
+        if (!uris || uris.length !== 1 || !isTrackUri(uris[0])) return false;
+        const cached = trackCache.get(uris[0]);
+        if (cached) return cached.isPlayable === false;
+        return metadataCache.get(uris[0])?.playable === false;
+      },
+      "play"
+    ).register();
+
+    contextMenuRegistered = true;
+  }
+
+  function attachPlayerAndRouteSync() {
+    if (!playerSyncAttached && Spicetify?.Player?.addEventListener) {
+      const snapshotNativeTrack = () => {
+        const d = Spicetify.Player.data;
+        const uri = d?.item?.uri;
+        const ctxUri = d?.context?.uri || null;
+        if (!uri || activeSession) return;
+        if (ctxUri) preloadContext(ctxUri);
+        const idx =
+          typeof d?.index?.itemIndex === "number"
+            ? d.index.itemIndex
+            : lastNativeTrack?.uri === uri && lastNativeTrack?.contextUri === ctxUri
+            ? lastNativeTrack.index
+            : null;
+        lastNativeTrack = {
+          uri,
+          contextUri: ctxUri,
+          index: idx,
+          duration: Number(d?.duration) || Number(Spicetify.Player?.getDuration?.()) || 0,
+          progress: Number(Spicetify.Player?.getProgress?.()) || Number(d?.positionAsOfTimestamp) || 0,
+          at: Date.now(),
+        };
+      };
+
+      const onNativePlayPause = () => {
+        if (activeSession && Spicetify.Player.data?.isPaused === false) {
+          playRequestSeq++;
+          stopPlayback();
+        } else {
+          snapshotNativeTrack();
+        }
+      };
+
+      const onNativeSongChange = async () => {
+        const d = Spicetify.Player.data;
+        const prev = lastNativeTrack;
+        if (activeSession && d?.isPaused === false) {
+          playRequestSeq++;
+          stopPlayback();
+          return;
+        }
+        const newUri = d?.item?.uri;
+        const ctxUri = d?.context?.uri || null;
+        if (ctxUri) preloadContext(ctxUri);
+
+        if (
+          !activeSession &&
+          !d?.shuffle &&
+          prev?.uri &&
+          newUri &&
+          newUri !== prev.uri &&
+          ctxUri &&
+          ctxUri === prev.contextUri &&
+          Date.now() - lastManualActionAt > 1200 &&
+          prev.duration > 0 &&
+          prev.duration - prev.progress <= 6500
+        ) {
+          const ctx = await getContextTracks(ctxUri, prev.index || 0, false);
+          if (ctx?.items?.length) {
+            const prevPos = resolveCurrentPosition(ctx.items, prev.uri, prev.index);
+            const newPos = resolveCurrentPosition(ctx.items, newUri, null);
+            if (
+              prevPos >= 0 &&
+              newPos > prevPos + 1 &&
+              ctx.items.slice(prevPos + 1, newPos).every((t) => t.isPlayable === false)
+            ) {
+              const skipped = ctx.items[prevPos + 1];
+              if (skipped && isTrackUri(skipped.uri)) {
+                pauseNativeSpotify();
+                metadataCache.set(skipped.uri, {
+                  ...(metadataCache.get(skipped.uri) || {}),
+                  uri: skipped.uri,
+                  name: skipped.name,
+                  artists: skipped.artists,
+                  artistObjects: skipped.artistObjects,
+                  albumUri: skipped.albumUri,
+                  durationMs: skipped.durationMs,
+                  cover: skipped.cover,
+                  playable: false,
+                });
+                void playTrackUri(skipped.uri, { contextUri: ctxUri, index: skipped.index });
+                return;
+              }
+            }
+          }
+        }
+
+        snapshotNativeTrack();
+        syncQueuePanel();
+      };
+
+      Spicetify.Player.addEventListener("onplaypause", onNativePlayPause);
+      Spicetify.Player.addEventListener("songchange", () => void onNativeSongChange());
+      Spicetify.Player.addEventListener("onprogress", () => {
+        if (!activeSession && Spicetify.Player.data?.isPaused === false) {
+          snapshotNativeTrack();
+        }
+      });
+      snapshotNativeTrack();
+      playerSyncAttached = true;
+    }
+
+    const preloadCurrentRoute = () => {
+      const path = Spicetify?.Platform?.History?.location?.pathname || "";
+      const m = path.match(/^\/(playlist|album)\/([A-Za-z0-9]+)$/);
+      if (m) preloadContext(`spotify:${m[1]}:${m[2]}`);
+      else if (path.startsWith("/collection/tracks")) preloadContext("spotify:collection:tracks");
+    };
+
+    if (!routeListenerAttached && Spicetify?.Platform?.History?.listen) {
+      Spicetify.Platform.History.listen(() => {
+        preloadCurrentRoute();
+        setTimeout(scanVisibleRows, 250);
+      });
+      routeListenerAttached = true;
+    }
+    preloadCurrentRoute();
+  }
+
+  async function init() {
+    for (let i = 0; i < 80; i++) {
+      if (
+        window.Spicetify?.ContextMenu?.Item &&
+        window.Spicetify?.Platform?.GraphQLLoader &&
+        window.Spicetify?.GraphQL?.Definitions &&
+        window.Spicetify?.Player
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+
+    attachDomListeners();
+    registerContextMenu();
+    attachPlayerAndRouteSync();
+    console.log(`[play-unavailable] v${VERSION} loaded`);
+  }
+
+  void init();
+})();
