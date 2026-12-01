@@ -1,24 +1,33 @@
 // Open in YouTube — Spicetify extension
 // Adds "Open in YouTube" and "Open in YouTube Music" to the track context menu.
-// No API key, no quota, no network calls except one metadata read per click.
+// No API key, no quota, no account. One GraphQL read per click.
 
 (function OpenInYouTube() {
     "use strict";
 
-    if (!Spicetify || !Spicetify.ContextMenu || !Spicetify.CosmosAsync) {
+    if (!Spicetify || !Spicetify.ContextMenu) {
+        setTimeout(OpenInYouTube, 200);
+        return;
+    }
+    if (!Spicetify.Platform || !Spicetify.Platform.GraphQLLoader) {
         setTimeout(OpenInYouTube, 200);
         return;
     }
 
     const MAX_TRACKS = 8;
     const TRACK_URI = /^spotify:track:([A-Za-z0-9]{22})$/;
+    const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
 
     // Noise commonly appended to track titles that ruins a YouTube search.
     const NOISE = [
         /\s*\((?:official\s+)?(?:music\s+)?video\)/gi,
         /\s*\[(?:official|audio|lyrics?|visuali[sz]er|hd|hq|4k)[^\]]*\]/gi,
+        /\s*[\(\[](?:feat|ft|featuring)\.?\s[^)\]]*[)\]]/gi,
+        /\s*[\(\[](?:prod\.?|produced by)\s[^)\]]*[)\]]/gi,
+        /\s*[\(\[](?:from|from the)\s+["'][^"']*["'][)\]]/gi,
         /\s*[\(\[](?:remaster(?:ed)?(?:\s+\d{4})?|live|radio edit|single version|album version|bonus track|mono|stereo)\)\]?/gi,
         /\s*-\s*(?:remaster(?:ed)?(?:\s+\d{4})?|live|radio edit|single version|album version|bonus track)\s*$/gi,
+        /\s*[-–]\s*(?:feat|ft|featuring)\.?\s.*$/gi,
     ];
 
     function cleanTitle(title) {
@@ -32,30 +41,82 @@
         return match ? match[1] : null;
     }
 
+    function pushName(list, value) {
+        if (value && list.indexOf(value) === -1) list.push(value);
+    }
+
+    function readArtists(track) {
+        const names = [];
+
+        const groups = [
+            track.firstArtist && track.firstArtist.items,
+            track.otherArtists && track.otherArtists.items,
+            Array.isArray(track.artists) ? track.artists : null,
+            track.artists && track.artists.items,
+        ];
+
+        for (const group of groups) {
+            if (!Array.isArray(group)) continue;
+            for (const artist of group) {
+                if (!artist) continue;
+                pushName(names, (artist.profile && artist.profile.name) || artist.name);
+            }
+        }
+
+        if (names.length === 0 && track.firstArtist && track.firstArtist.profile) {
+            pushName(names, track.firstArtist.profile.name);
+        }
+
+        return names;
+    }
+
     async function readTrack(uri) {
-        const id = trackId(uri);
-        if (!id) return null;
+        if (!trackId(uri)) return null;
 
         // Fast path: the track is already playing, so no request is needed.
         const current = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
         if (current && current.uri === uri && current.name) {
-            return current;
+            const artists = (current.artists || [])
+                .map(function (artist) { return artist && artist.name; })
+                .filter(Boolean);
+            return { name: current.name, artists: artists };
         }
 
-        try {
-            return await Spicetify.CosmosAsync.get("https://api.spotify.com/v1/tracks/" + id);
-        } catch (error) {
-            console.error("[open-in-youtube] could not read track " + uri, error);
-            return null;
+        const definitions = (Spicetify.GraphQL && Spicetify.GraphQL.Definitions) || {};
+
+        for (const defName of TRACK_DEFS) {
+            const definition = definitions[defName];
+            if (!definition) continue;
+            try {
+                const response = await Spicetify.Platform.GraphQLLoader(definition, { uri: uri });
+                const data = response && response.data;
+                if (!data) continue;
+                const track = data.trackUnion || data.track || data.trackV2 || data.track_v2;
+                if (!track || !track.name) continue;
+                return { name: track.name, artists: readArtists(track) };
+            } catch (error) {
+                // Definition exists but does not accept this shape — try the next one.
+            }
         }
+
+        // Last resort: a title-only definition.
+        try {
+            const nameDef = definitions.getTrackName;
+            if (nameDef) {
+                const response = await Spicetify.Platform.GraphQLLoader(nameDef, { uri: uri });
+                const track = response && response.data && response.data.trackUnion;
+                if (track && track.name) return { name: track.name, artists: [] };
+            }
+        } catch (error) {
+            // Ignore and fail below.
+        }
+
+        return null;
     }
 
     function buildQuery(track) {
-        const artists = (track.artists || [])
-            .map(function (artist) { return artist && artist.name; })
-            .filter(Boolean)
-            .join(", ");
         const title = cleanTitle(track.name);
+        const artists = (track.artists || []).join(", ");
         return [artists, title].filter(Boolean).join(" ").trim();
     }
 
@@ -72,7 +133,12 @@
         const queries = [];
 
         for (const uri of selected) {
-            const track = await readTrack(uri);
+            let track = null;
+            try {
+                track = await readTrack(uri);
+            } catch (error) {
+                console.error("[open-in-youtube] read failed for " + uri, error);
+            }
             if (!track) continue;
             const query = buildQuery(track);
             if (query) queries.push(query);
