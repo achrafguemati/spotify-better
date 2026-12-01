@@ -1,10 +1,13 @@
 * text=auto
 
-# Windows scripts must keep CRLF - cmd.exe breaks on LF-only batch files
-*.cmd   text eol=crlf
-*.bat   text eol=crlf
-*.vbs   text eol=crlf
-*.ps1   text eol=crlf
-*.psm1  text eol=crlf
+# Windows scripts are stored byte-for-byte so that raw.githubusercontent.com
+# serves CRLF. cmd.exe breaks on LF-only batch files.
+*.cmd   -text
+*.bat   -text
+*.vbs   -text
+*.ps1   -text
+*.psm1  -text
 
 *.md    text eol=lf
+.gitignore   text eol=lf
+.gitattributes text eol=lf

@@ -28,6 +28,14 @@ foreach ($name in $files) {
     Write-Host "  Downloading $name ..." -ForegroundColor Gray
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out -TimeoutSec 30
 
+    # Batch files must keep CRLF line endings. Normalise defensively in case
+    # the raw download was served with LF (as GitHub does for normalised blobs).
+    if ($name -match '\.(cmd|bat|vbs|ps1)$') {
+        $text = [System.IO.File]::ReadAllText($out)
+        $fixed = $text -replace "`r`n", "`n" -replace "`n", "`r`n"
+        [System.IO.File]::WriteAllText($out, $fixed, (New-Object System.Text.UTF8Encoding($false)))
+    }
+
     $hash = (Get-FileHash -Path $out -Algorithm SHA256).Hash
     Write-Host "  SHA-256  $hash" -ForegroundColor DarkGray
 }
