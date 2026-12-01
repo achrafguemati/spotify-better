@@ -101,7 +101,7 @@ Exit `0` means healthy, `10` means it would repair on next launch.
 
 ### Open in YouTube
 
-`extensions/open-in-youtube.js` adds two items to the track right-click menu:
+[`extensions/open-in-youtube.js`](extensions/open-in-youtube.js) (also published separately at [achrafguemati/open-in-youtube](https://github.com/achrafguemati/open-in-youtube)) adds two items to the track right-click menu:
 
 - **Open in YouTube**
 - **Open in YouTube Music**
@@ -110,7 +110,12 @@ It opens a plain YouTube search for "artist + title" in your browser. No API key
 
 This is deliberately different from key-based extensions: those look up a real video ID through the YouTube Data API (100 quota units per search, ~100 clicks/day). A search URL needs nothing and never hits a quota — slightly less precise, but it always works.
 
-Install it manually:
+Install from **Spicetify Marketplace** (recommended so it appears under **Installed**):
+
+1. Open Marketplace → **Extensions** → search **Open in YouTube**.
+2. Click **Install**.
+
+Or install manually:
 
 ```
 copy extensions\open-in-youtube.js "%APPDATA%\spicetify\Extensions\"

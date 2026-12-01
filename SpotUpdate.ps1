@@ -307,53 +307,160 @@ function Read-MarketplaceFromSpotify {
         return $null
     }
 
-    Start-Sleep -Seconds 3
     $cdpTempScript = Join-Path $env:TEMP ("_cdp_read_mkt_" + [guid]::NewGuid().ToString('N') + '.mjs')
     try {
-        $targets = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json' -UseBasicParsing -TimeoutSec 3
-        $target = $targets | Where-Object { $_.url -match 'xpui|spotify' } | Select-Object -First 1
+        $target = $null
+        for ($i = 0; $i -lt 20; $i++) {
+            try {
+                $targets = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json' -UseBasicParsing -TimeoutSec 3
+                $target = $targets | Where-Object { $_.type -eq 'page' -and $_.url -match 'xpui|spotify' } | Select-Object -First 1
+                if ($target) { break }
+            } catch {}
+            Start-Sleep -Milliseconds 500
+        }
         if (-not $target) {
             Write-Log "No Spotify xpui target found on CDP." 'WARN'
             return $null
         }
 
         $nodeScript = @'
-const targetId = process.argv[2];
-async function main() {
-    const res = await fetch('http://127.0.0.1:9222/json');
-    const targets = await res.json();
-    const target = targets.find(t => t.id === targetId);
-    if (!target) process.exit(1);
+const CDP = 'http://127.0.0.1:9222';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-    const ws = new WebSocket(target.webSocketDebuggerUrl);
-    ws.addEventListener('open', () => {
-        ws.send(JSON.stringify({
-            id: 1,
-            method: 'Runtime.evaluate',
-            params: {
-                expression: 'JSON.stringify(Array.from({length: localStorage.length}, (_, i) => { const k = localStorage.key(i); return [k, localStorage.getItem(k)]; }).filter(([k]) => k && k.startsWith("marketplace:")))',
-                returnByValue: true
-            }
-        }));
-    });
-    ws.addEventListener('message', (event) => {
-        const msg = JSON.parse(event.data);
-        if (msg.id === 1 && msg.result && msg.result.result) {
-            console.log(msg.result.result.value);
-            ws.close();
-        } else if (msg.id === 1 && msg.error) {
-            console.error(msg.error.message);
-            ws.close();
+async function connectXpui() {
+    for (let i = 0; i < 20; i++) {
+        const res = await fetch(CDP + '/json');
+        const targets = await res.json();
+        const target = targets.find((t) => t.type === 'page' && /xpui|spotify/i.test(t.url));
+        if (target) {
+            const ws = new WebSocket(target.webSocketDebuggerUrl);
+            await new Promise((resolve, reject) => {
+                ws.addEventListener('open', resolve, { once: true });
+                ws.addEventListener('error', reject, { once: true });
+            });
+            let seq = 0;
+            const call = (method, params = {}) => new Promise((resolve, reject) => {
+                const id = ++seq;
+                const onMsg = (ev) => {
+                    const msg = JSON.parse(ev.data);
+                    if (msg.id === id) {
+                        ws.removeEventListener('message', onMsg);
+                        msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+                    }
+                };
+                ws.addEventListener('message', onMsg);
+                ws.send(JSON.stringify({ id, method, params }));
+            });
+            await call('Runtime.enable');
+            return { ws, call };
         }
-    });
-    ws.addEventListener('close', () => process.exit(0));
-    ws.addEventListener('error', () => process.exit(1));
-    setTimeout(() => process.exit(1), 10000);
+        await sleep(500);
+    }
+    throw new Error('xpui target unavailable');
 }
-main();
+
+async function main() {
+    let conn = await connectXpui();
+    try {
+        for (let i = 0; i < 30; i++) {
+            try {
+                const readyRes = await conn.call('Runtime.evaluate', {
+                    expression: '!!(window.Spicetify && window.indexedDB)',
+                    returnByValue: true
+                });
+                if (readyRes?.result?.value === true) break;
+            } catch {
+                try { conn.ws.close(); } catch {}
+                await sleep(800);
+                conn = await connectXpui();
+            }
+            await sleep(500);
+        }
+
+        await sleep(1500);
+
+        const expr = `(async () => {
+            const merged = new Map();
+            for (let i = 0; i < window.localStorage.length; i++) {
+                const k = window.localStorage.key(i);
+                if (k && k.startsWith("marketplace:")) {
+                    const v = window.localStorage.getItem(k);
+                    if (v !== null) merged.set(k, v);
+                }
+            }
+            if (window.indexedDB) {
+                let dbExists = true;
+                if (typeof window.indexedDB.databases === "function") {
+                    try {
+                        const dbs = await window.indexedDB.databases();
+                        dbExists = dbs.some((d) => d && d.name === "spicetify-marketplace");
+                    } catch {}
+                }
+                if (dbExists) {
+                    const idbPairs = await new Promise((resolve) => {
+                        const req = window.indexedDB.open("spicetify-marketplace");
+                        req.onerror = () => resolve([]);
+                        req.onupgradeneeded = () => {
+                            try { req.transaction?.abort(); } catch {}
+                            resolve([]);
+                        };
+                        req.onsuccess = () => {
+                            const db = req.result;
+                            if (!db.objectStoreNames.contains("settings")) {
+                                db.close();
+                                return resolve([]);
+                            }
+                            try {
+                                const tx = db.transaction("settings", "readonly");
+                                const getAll = tx.objectStore("settings").getAll();
+                                getAll.onsuccess = () => {
+                                    const out = [];
+                                    for (const row of getAll.result || []) {
+                                        if (row && typeof row.key === "string" && row.key.startsWith("marketplace:") && typeof row.value === "string") {
+                                            out.push([row.key, row.value]);
+                                        }
+                                    }
+                                    db.close();
+                                    resolve(out);
+                                };
+                                getAll.onerror = () => { db.close(); resolve([]); };
+                            } catch {
+                                db.close();
+                                resolve([]);
+                            }
+                        };
+                    });
+                    for (const [k, v] of idbPairs) {
+                        merged.set(k, v);
+                    }
+                }
+            }
+            return JSON.stringify(Array.from(merged.entries()));
+        })()`;
+
+        const evalRes = await conn.call('Runtime.evaluate', {
+            expression: expr,
+            awaitPromise: true,
+            returnByValue: true
+        });
+        if (evalRes?.result?.value) {
+            console.log(evalRes.result.value);
+        } else {
+            process.exitCode = 1;
+        }
+    } finally {
+        try { conn.ws.close(); } catch {}
+    }
+}
+
+main().catch((err) => {
+    console.error(err?.message || err);
+    process.exit(1);
+});
+setTimeout(() => process.exit(1), 30000).unref();
 '@
         Write-Utf8Text -Path $cdpTempScript -Content $nodeScript
-        $output = (& node $cdpTempScript $target.id 2>$null | Out-String).Trim()
+        $output = (& node $cdpTempScript 2>$null | Out-String).Trim()
         if ($LASTEXITCODE -eq 0 -and $output) {
             $pairs = $output | ConvertFrom-Json
             $result = [ordered]@{}
@@ -413,11 +520,18 @@ function Sync-MarketplaceRestoreFile {
     $payloadB64 = [Convert]::ToBase64String($script:Utf8NoBom.GetBytes($compactJson))
     $extCount = Get-BackupExtCount $sortedMap
 
-    $jsContent = @"
+    $jsTemplate = @'
 // Auto-restore Spicetify Marketplace settings from backup (generated by SpotUpdate.ps1)
-(function () {
+(async function () {
     "use strict";
-    const payloadB64 = "$payloadB64";
+    const payloadB64 = "__PAYLOAD_B64__";
+    const DB_NAME = "spicetify-marketplace";
+    const STORE_NAME = "settings";
+    const LIST_KEYS = [
+        "marketplace:installed-extensions",
+        "marketplace:installed-themes",
+        "marketplace:installed-snippets"
+    ];
 
     function decodeBase64Utf8(b64) {
         const bin = atob(b64);
@@ -440,6 +554,31 @@ function Sync-MarketplaceRestoreFile {
         }
     }
 
+    function sleep(ms) {
+        return new Promise(function (resolve) { setTimeout(resolve, ms); });
+    }
+
+    function wasRecentlyRestored() {
+        try {
+            if (sessionStorage.getItem("spotupdate:restored-once") === "1") return true;
+        } catch (err) {}
+        try {
+            const m = String(window.name || "").match(/__spotupdate_restored=(\d+)/);
+            if (m && (Date.now() - Number(m[1])) < 15000) return true;
+        } catch (err) {}
+        return false;
+    }
+
+    function markRestored() {
+        try {
+            sessionStorage.setItem("spotupdate:restored-once", "1");
+        } catch (err) {}
+        try {
+            const cleaned = String(window.name || "").replace(/__spotupdate_restored=\d+;?/g, "");
+            window.name = cleaned + "__spotupdate_restored=" + Date.now() + ";";
+        } catch (err) {}
+    }
+
     let backupItems;
     try {
         backupItems = JSON.parse(decodeBase64Utf8(payloadB64));
@@ -452,39 +591,180 @@ function Sync-MarketplaceRestoreFile {
         return;
     }
 
-    const backupArr = safeParseArray(backupItems["marketplace:installed-extensions"]);
-    const currentArr = safeParseArray(localStorage.getItem("marketplace:installed-extensions"));
+    const backupKeys = Object.keys(backupItems).filter(function (k) {
+        return typeof backupItems[k] === "string";
+    });
+    if (backupKeys.length === 0) {
+        return;
+    }
 
-    let needsRestore = backupArr.length > 0 && currentArr.length === 0;
-    if (!needsRestore && backupArr.length > 0) {
-        for (const ext of backupArr) {
-            if (!currentArr.includes(ext) || localStorage.getItem(ext) === null) {
-                needsRestore = true;
-                break;
+    function computeMissing(getVal) {
+        const missing = {};
+        let hasMissing = false;
+
+        for (const listKey of LIST_KEYS) {
+            const bArr = safeParseArray(backupItems[listKey]);
+            if (bArr.length === 0) continue;
+            const cArr = safeParseArray(getVal(listKey));
+            const merged = cArr.slice();
+            let listChanged = false;
+            for (const itemKey of bArr) {
+                if (!merged.includes(itemKey)) {
+                    merged.push(itemKey);
+                    listChanged = true;
+                }
+                if (typeof backupItems[itemKey] === "string" && getVal(itemKey) === null) {
+                    missing[itemKey] = backupItems[itemKey];
+                    hasMissing = true;
+                }
+            }
+            if (listChanged) {
+                missing[listKey] = JSON.stringify(merged);
+                hasMissing = true;
             }
         }
+
+        for (const k of backupKeys) {
+            if (k.startsWith("marketplace:installed:") || LIST_KEYS.includes(k)) continue;
+            if (getVal(k) === null) {
+                missing[k] = backupItems[k];
+                hasMissing = true;
+            }
+        }
+
+        return hasMissing ? missing : null;
     }
 
-    if (needsRestore) {
-        if (sessionStorage.getItem("spotupdate:restored-once") === "1") {
-            console.warn("[marketplace-restore] Restore already ran this session; skipping reload.");
+    async function hasMarketplaceDb() {
+        if (!window.indexedDB || typeof window.indexedDB.databases !== "function") {
+            return false;
+        }
+        try {
+            const dbs = await window.indexedDB.databases();
+            return dbs.some(function (d) { return d && d.name === DB_NAME; });
+        } catch (err) {
+            return false;
+        }
+    }
+
+    function readIdbMap() {
+        return new Promise(function (resolve) {
+            const req = window.indexedDB.open(DB_NAME);
+            req.onerror = function () { resolve(null); };
+            req.onupgradeneeded = function () {
+                try { if (req.transaction) req.transaction.abort(); } catch (err) {}
+                resolve(null);
+            };
+            req.onsuccess = function () {
+                const db = req.result;
+                if (!db.objectStoreNames.contains(STORE_NAME)) {
+                    db.close();
+                    resolve(null);
+                    return;
+                }
+                try {
+                    const tx = db.transaction(STORE_NAME, "readonly");
+                    const getAll = tx.objectStore(STORE_NAME).getAll();
+                    getAll.onsuccess = function () {
+                        const map = new Map();
+                        const rows = getAll.result || [];
+                        for (const row of rows) {
+                            if (row && typeof row.key === "string" && typeof row.value === "string") {
+                                map.set(row.key, row.value);
+                            }
+                        }
+                        db.close();
+                        resolve(map);
+                    };
+                    getAll.onerror = function () { db.close(); resolve(null); };
+                } catch (err) {
+                    db.close();
+                    resolve(null);
+                }
+            };
+        });
+    }
+
+    function writeIdbEntries(entries) {
+        return new Promise(function (resolve) {
+            const req = window.indexedDB.open(DB_NAME);
+            req.onerror = function () { resolve(false); };
+            req.onsuccess = function () {
+                const db = req.result;
+                if (!db.objectStoreNames.contains(STORE_NAME)) {
+                    db.close();
+                    resolve(false);
+                    return;
+                }
+                try {
+                    const tx = db.transaction(STORE_NAME, "readwrite");
+                    const store = tx.objectStore(STORE_NAME);
+                    for (const entry of Object.entries(entries)) {
+                        store.put({ key: entry[0], value: entry[1] });
+                    }
+                    store.put({ key: "internal:local-storage-migrated", value: "1" });
+                    tx.oncomplete = function () { db.close(); resolve(true); };
+                    tx.onerror = function () { db.close(); resolve(false); };
+                    tx.onabort = function () { db.close(); resolve(false); };
+                } catch (err) {
+                    db.close();
+                    resolve(false);
+                }
+            };
+        });
+    }
+
+    let dbReady = await hasMarketplaceDb();
+    if (!dbReady && window.indexedDB && typeof window.indexedDB.databases === "function" && localStorage.getItem("marketplace:installed-extensions") === null) {
+        for (let i = 0; i < 15; i++) {
+            await sleep(250);
+            dbReady = await hasMarketplaceDb();
+            if (dbReady) break;
+        }
+    }
+
+    if (dbReady) {
+        const idbMap = await readIdbMap();
+        if (idbMap) {
+            const missing = computeMissing(function (k) {
+                return idbMap.has(k) ? idbMap.get(k) : null;
+            });
+            if (!missing) {
+                return;
+            }
+            if (wasRecentlyRestored()) {
+                console.warn("[marketplace-restore] Restore already ran recently; skipping reload.");
+                return;
+            }
+            console.log("[marketplace-restore] Restoring missing Marketplace settings to IndexedDB...");
+            const ok = await writeIdbEntries(missing);
+            if (ok) {
+                markRestored();
+                setTimeout(function () { location.reload(); }, 300);
+            }
             return;
         }
-        console.log("[marketplace-restore] Restoring missing Marketplace settings...");
-        for (const [key, value] of Object.entries(backupItems)) {
-            try {
-                if (typeof value === "string") {
-                    localStorage.setItem(key, value);
-                }
-            } catch (err) {}
-        }
-        sessionStorage.setItem("spotupdate:restored-once", "1");
-        setTimeout(function () {
-            location.reload();
-        }, 500);
     }
+
+    const lsMissing = computeMissing(function (k) { return localStorage.getItem(k); });
+    if (!lsMissing) {
+        return;
+    }
+    if (wasRecentlyRestored()) {
+        console.warn("[marketplace-restore] Restore already ran recently; skipping reload.");
+        return;
+    }
+    console.log("[marketplace-restore] Restoring missing Marketplace settings to localStorage...");
+    for (const entry of Object.entries(lsMissing)) {
+        try {
+            localStorage.setItem(entry[0], entry[1]);
+        } catch (err) {}
+    }
+    markRestored();
+    setTimeout(function () { location.reload(); }, 300);
 })();
-"@
+'@
+    $jsContent = $jsTemplate.Replace('__PAYLOAD_B64__', $payloadB64)
 
     $normalizedNew = ($jsContent.TrimEnd() + "`n") -replace "`r`n", "`n"
     $existingText = if (Test-Path $script:RestoreExtension) {
