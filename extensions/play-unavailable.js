@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.8.2";
+  const VERSION = "1.8.9";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -18,7 +18,6 @@
   ];
   const INVIDIOUS_INSTANCES = [
     "https://yt.chocolatemoo53.com",
-    "https://inv.nadeko.net",
   ];
 
   const POSITIVE_MARKERS = [
@@ -104,6 +103,7 @@
   let audioEl = null;
   let audioLoadSeq = 0;
   let currentLoudnessDb = null;
+  let directAudioCooldownUntil = 0;
   let adShieldMuted = false;
   let adShieldTimer = null;
   let ytHost = null;
@@ -493,7 +493,8 @@
       }
 
       /* Queue Now Playing & Upcoming Next-From items */
-      body.pu-active-bar .pu-queue-stale-hidden {
+      body.pu-active-bar .pu-queue-stale-hidden,
+      body.pu-active-bar .pu-queue-stale-next {
         display: none !important;
       }
       body.pu-active-bar .pu-queue-nowplaying,
@@ -642,12 +643,26 @@
         const def = defs[name];
         if (!def) continue;
         try {
-          const res = await loader(def, { uri });
+          const res = await Promise.race([
+            loader(def, { uri }),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1200)),
+          ]);
           const data = res?.data || res;
           const t = data?.trackUnion || data?.track || data?.trackV2 || data?.track_v2;
           if (!t) continue;
           const artistObjs = extractArtistsFromGraphQL(t);
           const artistNames = artistObjs.map((a) => a.name);
+          let savedVal = typeof t.saved === "boolean" ? t.saved : cached.saved;
+          if (typeof savedVal !== "boolean" && Spicetify?.Platform?.LibraryAPI?.contains) {
+            try {
+              const resSaved = await Promise.race([
+                Spicetify.Platform.LibraryAPI.contains(uri),
+                new Promise((resolve) => setTimeout(() => resolve(null), 600)),
+              ]);
+              if (Array.isArray(resSaved) && typeof resSaved[0] === "boolean") savedVal = resSaved[0];
+              else if (typeof resSaved === "boolean") savedVal = resSaved;
+            } catch {}
+          }
           const merged = {
             uri,
             name: t.name || cached.name || "",
@@ -657,7 +672,7 @@
             albumUri: t.albumOfTrack?.uri || cached.albumUri || "",
             durationMs: Number(t.duration?.totalMilliseconds) || cached.durationMs || 0,
             cover: extractCoverFromGraphQL(t) || cached.cover || "",
-            saved: typeof t.saved === "boolean" ? t.saved : Boolean(cached.saved),
+            saved: Boolean(savedVal),
             playable: t.playability ? Boolean(t.playability.playable) : cached.playable,
           };
           metadataCache.set(uri, merged);
@@ -670,6 +685,15 @@
       }
     }
 
+    let savedFallback = cached.saved;
+    if (typeof savedFallback !== "boolean" && Spicetify?.Platform?.LibraryAPI?.contains) {
+      try {
+        const resSaved = await Spicetify.Platform.LibraryAPI.contains(uri);
+        if (Array.isArray(resSaved) && typeof resSaved[0] === "boolean") savedFallback = resSaved[0];
+        else if (typeof resSaved === "boolean") savedFallback = resSaved;
+      } catch {}
+    }
+
     return {
       uri,
       name: cached.name || "",
@@ -679,7 +703,7 @@
       albumUri: cached.albumUri || "",
       durationMs: cached.durationMs || 0,
       cover: cached.cover || "",
-      saved: Boolean(cached.saved),
+      saved: Boolean(savedFallback),
       playable: cached.playable,
     };
   }
@@ -762,7 +786,8 @@
 
   async function searchPiped(baseUrl, query) {
     const data = await fetchJsonWithTimeout(
-      `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=videos`
+      `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=videos`,
+      3600
     );
     const items = Array.isArray(data?.items) ? data.items : [];
     return items
@@ -783,7 +808,8 @@
 
   async function searchInvidious(baseUrl, query) {
     const data = await fetchJsonWithTimeout(
-      `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`
+      `${baseUrl}/api/v1/search?q=${encodeURIComponent(query)}&type=video`,
+      3600
     );
     const items = Array.isArray(data) ? data : [];
     return items
@@ -897,37 +923,55 @@
     if (ytCandidateCache.has(meta.uri)) {
       return ytCandidateCache.get(meta.uri);
     }
-    const cleanTitle = cleanTitleForQuery(meta.name);
-    const artistsText = (meta.artists || []).slice(0, 2).join(" ");
-    const query = [artistsText, cleanTitle].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
-    if (!query) return [];
-
-    const tasks = [
-      ...PIPED_INSTANCES.map((u) => () => searchPiped(u, query)),
-      ...INVIDIOUS_INSTANCES.map((u) => () => searchInvidious(u, query)),
-    ];
-
-    const byId = new Map();
-    for (let i = 0; i < tasks.length; i += 2) {
-      const batch = tasks.slice(i, i + 2).map((fn) => fn().catch(() => []));
-      const results = await Promise.all(batch);
-      for (const list of results) {
-        for (const item of list) {
-          if (!byId.has(item.videoId)) {
-            byId.set(item.videoId, item);
-          }
-        }
-      }
-      if (byId.size >= 5) break;
+    const idbCached = await idbGetValue(`cand:${meta.uri}`).catch(() => null);
+    if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < 7 * 24 * 60 * 60 * 1000) {
+      ytCandidateCache.set(meta.uri, idbCached.items);
+      return idbCached.items;
     }
 
+    const cleanTitle = cleanTitleForQuery(meta.name);
+    const artistsText = (meta.artists || []).slice(0, 2).join(" ");
+    const rawQuery = [artistsText, cleanTitle].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+    const asciiQuery = rawQuery.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    if (!rawQuery) return [];
+
+    const runSearch = async (qStr) => {
+      const providers = [
+        ...PIPED_INSTANCES.map((u) => () => searchPiped(u, qStr)),
+        ...INVIDIOUS_INSTANCES.map((u) => () => searchInvidious(u, qStr)),
+      ];
+      return await Promise.any(
+        providers.map(async (fn) => {
+          const list = await fn();
+          if (!list || !list.length) throw new Error("Empty search result");
+          return list;
+        })
+      );
+    };
+
+    const byId = new Map();
+    try {
+      const winner = await (asciiQuery !== rawQuery
+        ? Promise.any([runSearch(rawQuery), runSearch(asciiQuery)])
+        : runSearch(rawQuery));
+      for (const item of winner || []) {
+        if (!byId.has(item.videoId)) byId.set(item.videoId, item);
+      }
+    } catch {}
+
     const scored = Array.from(byId.values())
-      .map((cand) => ({ ...cand, score: scoreYouTubeCandidate(cand, meta) }))
+      .map((cand) => {
+        const score = scoreYouTubeCandidate(cand, meta);
+        return { ...cand, score };
+      })
       .sort((a, b) => b.score - a.score);
     const titleMatchedOnly = scored.filter((c) => c._titleMatched !== false);
     const ranked = (titleMatchedOnly.length ? titleMatchedOnly : scored).slice(0, 6);
 
-    if (ranked.length) ytCandidateCache.set(meta.uri, ranked);
+    if (ranked.length) {
+      ytCandidateCache.set(meta.uri, ranked);
+      idbSetValue(`cand:${meta.uri}`, { items: ranked, at: Date.now() });
+    }
     return ranked;
   }
 
@@ -965,8 +1009,15 @@
       })
       .filter(Boolean);
     const img = row.querySelector("img");
-    const addBtn = row.querySelector(".main-trackList-rowAddToPlaylistButton");
-    const saved = addBtn?.getAttribute("aria-checked") === "true";
+    const addBtn = row.querySelector(
+      '.main-trackList-rowAddToPlaylistButton, [data-testid="add-button"], button[aria-checked="true"]'
+    );
+    const saved =
+      addBtn?.getAttribute("aria-checked") === "true"
+        ? true
+        : addBtn?.getAttribute("aria-checked") === "false"
+        ? false
+        : undefined;
     return {
       name: titleEl?.textContent?.trim() || "",
       artists: artistObjects.map((a) => a.name),
@@ -1175,12 +1226,16 @@
     }
   }
 
-  function createQueueRowElement(item, isNowPlaying = false) {
+  function createQueueRowElement(item, isNowPlaying = false, isPlayableNative = false) {
     const li = document.createElement("li");
     li.className = isNowPlaying ? "pu-queue-nowplaying" : "pu-queue-next-item";
     li.dataset.puUri = item.uri;
     if (typeof item.index === "number") li.dataset.puIndex = String(item.index);
+    if (isPlayableNative) li.dataset.puPlayable = "true";
     const titleText = item.name || "Unknown Track";
+    const signHtml = isPlayableNative
+      ? ""
+      : `<span class="pu-unavail-sign" title="Unavailable on Spotify • Playable via Play Unavailable">${ICON_UNAVAIL_SIGN}</span>`;
     li.innerHTML = `
       <div class="pu-qn-cover-wrap">
         <img class="pu-qn-cover" alt="" />
@@ -1189,7 +1244,7 @@
       <div class="pu-qn-info">
         <div class="pu-qn-title-row">
           <div class="pu-qn-title"></div>
-          <span class="pu-unavail-sign" title="Unavailable on Spotify • Playable via Play Unavailable">${ICON_UNAVAIL_SIGN}</span>
+          ${signHtml}
         </div>
         <div class="pu-qn-artist"></div>
       </div>
@@ -1239,6 +1294,9 @@
         queueRoot.querySelectorAll(".pu-queue-stale-hidden").forEach((el) => {
           el.classList.remove("pu-queue-stale-hidden");
         });
+        queueRoot.querySelectorAll(".pu-queue-stale-next").forEach((el) => {
+          el.classList.remove("pu-queue-stale-next");
+        });
       } else if (nowUl) {
         const nativeNowLi = nowUl.querySelector("li:not(.pu-queue-nowplaying)");
         if (nativeNowLi && nativeNowLi.parentElement) {
@@ -1287,7 +1345,7 @@
         return;
       }
 
-      const upcoming = ctx.items.slice(curPos + 1, curPos + 30);
+      const upcoming = ctx.items.slice(curPos + 1, curPos + 28);
       const nativeNextLis = Array.from(
         nextUl.querySelectorAll("li:not(.pu-queue-next-item):not(.pu-queue-nowplaying)")
       );
@@ -1296,43 +1354,67 @@
         return;
       }
 
-      let nativeCursor = 0;
-      const pendingUnavailable = [];
+      const firstPlayableUpcoming = upcoming.find((it) => it.isPlayable !== false);
+      const firstPlayableNorm = firstPlayableUpcoming ? normalizeText(firstPlayableUpcoming.name) : "";
+      const nativeAligned =
+        !activeSession ||
+        (firstPlayableNorm &&
+          nativeNextLis
+            .slice(0, 4)
+            .some((li) => normalizeText(li.textContent || "").includes(firstPlayableNorm)));
+
       const desiredOps = [];
+      if (nativeAligned) {
+        nativeNextLis.forEach((li) => li.classList.remove("pu-queue-stale-next"));
+        let nativeCursor = 0;
+        const pendingUnavailable = [];
 
-      for (const item of upcoming) {
-        if (item.isPlayable === false) {
-          pendingUnavailable.push(item);
-          continue;
-        }
-
-        const normItemName = normalizeText(item.name);
-        let matchIdx = -1;
-        for (let j = nativeCursor; j < Math.min(nativeNextLis.length, nativeCursor + 4); j++) {
-          const liText = normalizeText(nativeNextLis[j].textContent || "");
-          if (normItemName && liText.includes(normItemName)) {
-            matchIdx = j;
-            break;
+        for (const item of upcoming) {
+          if (item.isPlayable === false) {
+            pendingUnavailable.push(item);
+            continue;
           }
-        }
 
-        if (matchIdx >= 0) {
-          const anchorLi = nativeNextLis[matchIdx];
-          const container = anchorLi.parentElement;
-          if (container) {
-            for (const unavail of pendingUnavailable) {
-              desiredOps.push({ item: unavail, parent: container, beforeEl: anchorLi });
+          const normItemName = normalizeText(item.name);
+          let matchIdx = -1;
+          for (let j = nativeCursor; j < Math.min(nativeNextLis.length, nativeCursor + 4); j++) {
+            const liText = normalizeText(nativeNextLis[j].textContent || "");
+            if (normItemName && liText.includes(normItemName)) {
+              matchIdx = j;
+              break;
             }
           }
-          pendingUnavailable.length = 0;
-          nativeCursor = matchIdx + 1;
-        }
-      }
 
-      if (pendingUnavailable.length && nativeCursor === nativeNextLis.length) {
-        const lastParent = nativeNextLis[nativeNextLis.length - 1]?.parentElement || nextUl;
-        for (const unavail of pendingUnavailable) {
-          desiredOps.push({ item: unavail, parent: lastParent, beforeEl: null });
+          if (matchIdx >= 0) {
+            const anchorLi = nativeNextLis[matchIdx];
+            const container = anchorLi.parentElement;
+            if (container) {
+              for (const unavail of pendingUnavailable) {
+                desiredOps.push({ item: unavail, parent: container, beforeEl: anchorLi, playableNative: false });
+              }
+            }
+            pendingUnavailable.length = 0;
+            nativeCursor = matchIdx + 1;
+          }
+        }
+
+        if (pendingUnavailable.length && nativeCursor === nativeNextLis.length) {
+          const lastParent = nativeNextLis[nativeNextLis.length - 1]?.parentElement || nextUl;
+          for (const unavail of pendingUnavailable) {
+            desiredOps.push({ item: unavail, parent: lastParent, beforeEl: null, playableNative: false });
+          }
+        }
+      } else {
+        const anchorFirst = nativeNextLis[0];
+        const container = anchorFirst?.parentElement || nextUl;
+        nativeNextLis.forEach((li) => li.classList.add("pu-queue-stale-next"));
+        for (const item of upcoming) {
+          desiredOps.push({
+            item,
+            parent: container,
+            beforeEl: anchorFirst || null,
+            playableNative: item.isPlayable !== false,
+          });
         }
       }
 
@@ -1344,6 +1426,7 @@
           if (!el || !el.isConnected) return false;
           if (el.dataset.puUri !== op.item.uri) return false;
           if (el.dataset.puContext !== qState.contextUri) return false;
+          if ((el.dataset.puPlayable === "true") !== Boolean(op.playableNative)) return false;
           const idxStr = typeof op.item.index === "number" ? String(op.item.index) : "";
           if ((el.dataset.puIndex || "") !== idxStr) return false;
           if (el.parentElement !== op.parent) return false;
@@ -1366,9 +1449,9 @@
           albumUri: op.item.albumUri,
           durationMs: op.item.durationMs,
           cover: op.item.cover,
-          playable: false,
+          playable: op.playableNative,
         });
-        const itemEl = createQueueRowElement(op.item, false);
+        const itemEl = createQueueRowElement(op.item, false, op.playableNative);
         itemEl.dataset.puContext = qState.contextUri;
         if (op.beforeEl) op.parent.insertBefore(itemEl, op.beforeEl);
         else op.parent.appendChild(itemEl);
@@ -1439,32 +1522,32 @@
     const v = Math.min(1, Math.max(0, Number(rawSpotifyFraction) || 0));
     if (v <= 0) return 0;
     const normFactor = !spotifyNormEnabled
-      ? 0.95
+      ? 0.92
       : spotifyNormLevel === 0
-      ? 0.58
+      ? 0.54
       : spotifyNormLevel === 2
-      ? 0.9
-      : 0.76;
-    return Math.max(1, Math.min(100, Math.round(Math.pow(v, 1.35) * 100 * normFactor)));
+      ? 0.88
+      : 0.72;
+    return Math.max(1, Math.min(100, Math.round(Math.pow(v, 1.55) * 100 * normFactor)));
   }
 
   function computeMatchedAudioGain(rawSpotifyFraction) {
     const v = Math.min(1, Math.max(0, Number(rawSpotifyFraction) || 0));
     if (v <= 0) return 0;
     const normFactor = !spotifyNormEnabled
-      ? 0.92
+      ? 0.9
       : spotifyNormLevel === 0
-      ? 0.38
+      ? 0.36
       : spotifyNormLevel === 2
       ? 0.72
       : 0.5;
-    let gain = Math.pow(v, 1.55) * normFactor;
+    let gain = Math.pow(v, 2.05) * normFactor;
     if (spotifyNormEnabled && typeof currentLoudnessDb === "number" && Number.isFinite(currentLoudnessDb)) {
       const targetRelDb = spotifyNormLevel === 0 ? -9 : spotifyNormLevel === 2 ? 3 : 0;
       const trackAdj = Math.pow(10, (targetRelDb - currentLoudnessDb) / 20);
       gain *= Math.min(1.35, Math.max(0.35, trackAdj));
     }
-    return Math.min(1, Math.max(0.01, gain));
+    return Math.min(1, Math.max(0.005, gain));
   }
 
   function syncSpotifyVolumeToYt(force = false) {
@@ -1754,14 +1837,33 @@
     return _puDbPromise;
   }
 
-  function idbWriteLastSession(payload) {
+  function idbSetValue(key, value) {
     void getSessionDb().then((db) => {
       if (!db) return;
       try {
         const tx = db.transaction("state", "readwrite");
-        tx.objectStore("state").put(payload, STORAGE_LAST_SESSION);
+        tx.objectStore("state").put(value, key);
       } catch {}
     });
+  }
+
+  async function idbGetValue(key) {
+    const db = await getSessionDb();
+    if (!db) return null;
+    return await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("state", "readonly");
+        const req = tx.objectStore("state").get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  function idbWriteLastSession(payload) {
+    idbSetValue(STORAGE_LAST_SESSION, payload);
   }
 
   function idbClearLastSession() {
@@ -1775,18 +1877,7 @@
   }
 
   async function idbReadLastSession() {
-    const db = await getSessionDb();
-    if (!db) return null;
-    return await new Promise((resolve) => {
-      try {
-        const tx = db.transaction("state", "readonly");
-        const req = tx.objectStore("state").get(STORAGE_LAST_SESSION);
-        req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
-    });
+    return await idbGetValue(STORAGE_LAST_SESSION);
   }
 
   function persistLastSession(force = false) {
@@ -1966,10 +2057,11 @@
         const curCand = activeSession.candidates?.[activeSession.candIndex];
         const idleSinceLoad = now - loadStartedAt;
         const idleSinceAdvance = now - Math.max(loadStartedAt, lastProgressAdvanceAt);
-        if (idleSinceAdvance > 8000 && !isSeeking && curCand) {
-          loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
-        } else if (!ytReady && idleSinceLoad > 8000 && curCand) {
-          loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
+        if ((!ytReady && idleSinceLoad > 3200) || (idleSinceAdvance > 4500 && !isSeeking)) {
+          if (curCand) {
+            directAudioCooldownUntil = Date.now() + 5 * 60 * 1000;
+            loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
+          }
         }
         return;
       }
@@ -2008,13 +2100,14 @@
   }
 
   async function resolveDirectAudioStream(videoId) {
+    if (Date.now() < directAudioCooldownUntil) return null;
     const cached = directAudioCache.get(videoId);
     if (cached && Date.now() - cached.fetchedAt < 20 * 60 * 1000) {
       return cached;
     }
 
     const tryInstance = async (baseUrl) => {
-      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 2500);
+      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 1800);
       const fmts = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
       const webmAudios = fmts
         .filter((f) => f?.url && String(f.type || "").toLowerCase().includes("audio/webm"))
@@ -2095,6 +2188,10 @@
       lastClockBaseAt = now;
       updateProgressUi();
       persistLastSession(false);
+      if (ytReady && ytPlaying && a.currentTime >= 2 && activeSession && !activeSession._prefetchedNext) {
+        activeSession._prefetchedNext = true;
+        prefetchUpcomingUnavailable();
+      }
     });
 
     a.addEventListener("ended", () => {
@@ -2104,6 +2201,7 @@
 
     a.addEventListener("error", () => {
       if (playbackMode !== "audio" || !activeSession) return;
+      directAudioCooldownUntil = Date.now() + 3 * 60 * 1000;
       const cand = activeSession.candidates?.[activeSession.candIndex];
       if (cand) {
         loadNoCookieIframe(cand, Math.floor(ytCurrentTime || pendingStartSec || 0));
@@ -2145,11 +2243,10 @@
     const id = ++msgSeq;
     const ifr = document.createElement("iframe");
     ifr.allow = "autoplay; encrypted-media";
-    ifr.referrerPolicy = "strict-origin-when-cross-origin";
     const startParam = startAt > 0 ? `&start=${startAt}` : "";
     ifr.src =
       `https://www.youtube-nocookie.com/embed/${encodeURIComponent(cand.videoId)}` +
-      `?autoplay=${ytPlaying ? "1" : "0"}&enablejsapi=1&playsinline=1&rel=0&vq=hd720&iv_load_policy=3&fs=0&disablekb=1&modestbranding=1${startParam}&origin=${encodeURIComponent(location.origin)}`;
+      `?autoplay=${ytPlaying ? "1" : "0"}&enablejsapi=1&playsinline=1&rel=0&vq=hd720${startParam}&origin=${encodeURIComponent(location.origin)}`;
 
     let listenAttempts = 0;
     const sendListen = () => {
@@ -2320,7 +2417,6 @@
       lastProgressAdvanceAt = Date.now();
       syncSpotifyVolumeToYt(true);
       postYtCommand("setPlaybackQuality", ["hd720"]);
-      postYtCommand("setPlaybackQualityRange", ["hd720", "hd1080"]);
       if (pendingStartSec > 0) {
         const jumpSec = pendingStartSec;
         pendingStartSec = 0;
@@ -2654,6 +2750,61 @@
     return true;
   }
 
+  let prefetchInFlight = false;
+  function prefetchUpcomingUnavailable() {
+    if (prefetchInFlight) return;
+    const qState = getActiveQueueState();
+    if (!qState?.contextUri) return;
+    const ctx = contextTrackCache.get(qState.contextUri);
+    if (!ctx?.items?.length) return;
+    const curPos = resolveCurrentPosition(ctx.items, qState.uri, qState.index);
+    if (curPos < 0) return;
+
+    const upcomingUnavail = ctx.items
+      .slice(curPos + 1, curPos + 15)
+      .filter((it) => it.isPlayable === false && isTrackUri(it.uri))
+      .slice(0, 1);
+    if (!upcomingUnavail.length) return;
+
+    prefetchInFlight = true;
+    void (async () => {
+      try {
+        for (const item of upcomingUnavail) {
+          const meta = {
+            uri: item.uri,
+            name: item.name,
+            artists: item.artists,
+            durationMs: item.durationMs,
+          };
+          const cands = await findYouTubeCandidates(meta).catch(() => []);
+          const top = cands.find((c) => !failedVideoIds.has(c.videoId)) || cands[0];
+          if (top?.videoId) {
+            await resolveDirectAudioStream(top.videoId).catch(() => null);
+          }
+        }
+      } finally {
+        prefetchInFlight = false;
+      }
+    })();
+  }
+
+  function updateSessionMetaInUi(meta) {
+    if (!activeSession || activeSession.meta?.uri !== meta.uri) return;
+    activeSession.meta = meta;
+    const mirrors = ensurePlaybarMirrors();
+    if (mirrors) {
+      if (meta.cover) mirrors.cover.src = meta.cover;
+      if (meta.name) mirrors.title.textContent = meta.name;
+      renderArtistLinks(mirrors.artists, meta);
+      updateSaveButtonUi(Boolean(meta.saved));
+    }
+    if (!ytDuration && meta.durationMs) {
+      ytDuration = Math.round(meta.durationMs / 1000);
+      updateProgressUi();
+    }
+    syncQueuePanel();
+  }
+
   async function playTrackUri(uri, opts = {}) {
     if (!isTrackUri(uri)) return;
 
@@ -2662,6 +2813,7 @@
       return;
     }
 
+    pauseNativeSpotify();
     const reqId = ++playRequestSeq;
     pendingStartSec = 0;
     const inferred = inferContextForUri(uri);
@@ -2669,29 +2821,36 @@
     const index = typeof opts.index === "number" ? opts.index : inferred.index;
 
     const cachedMeta = metadataCache.get(uri);
-    if (cachedMeta?.name) {
+    const hasImmediateMeta = Boolean(cachedMeta?.name);
+    let meta = cachedMeta || null;
+    if (hasImmediateMeta) {
       applyImmediatePlaybarSession(cachedMeta, contextUri, index);
+      void getTrackMetadata(uri).then((fresh) => {
+        if (reqId === playRequestSeq && fresh && (fresh.name || fresh.artists?.length)) {
+          updateSessionMetaInUi(fresh);
+        }
+      });
+    } else {
+      meta = await getTrackMetadata(uri);
+      if (reqId !== playRequestSeq) return;
+      if (!meta.name && !meta.artists?.length) {
+        notify("Track metadata unavailable on Spotify.", true);
+        stopPlayback();
+        return;
+      }
+      applyImmediatePlaybarSession(meta, contextUri, index);
     }
 
-    const meta = await getTrackMetadata(uri);
-    if (reqId !== playRequestSeq) return;
-
-    if (!meta.name && !meta.artists?.length) {
-      notify("Track metadata unavailable on Spotify.", true);
-      stopPlayback();
-      return;
-    }
-
-    applyImmediatePlaybarSession(meta, contextUri, index);
+    const candPromise = findYouTubeCandidates(meta).catch(() => []);
 
     const fastSpotifyAlt = Promise.race([
       findPlayableSpotifyMatch(meta).catch(() => null),
-      new Promise((resolve) => setTimeout(() => resolve(null), 1100)),
+      new Promise((resolve) => setTimeout(() => resolve(null), 450)),
     ]);
 
     const [spotifyAlt, rawCandidates] = await Promise.all([
       fastSpotifyAlt,
-      findYouTubeCandidates(meta).catch(() => []),
+      candPromise,
     ]);
     if (reqId !== playRequestSeq) return;
 
@@ -2803,7 +2962,7 @@
           return;
         }
 
-        // Click on Queue injected upcoming unavailable row (cover button or row)
+        // Click on Queue injected upcoming track (cover button or row)
         const queueItem = e.target?.closest?.(".pu-queue-next-item");
         if (queueItem) {
           lastManualActionAt = Date.now();
@@ -2813,7 +2972,11 @@
           const ctxUri = queueItem.dataset.puContext || null;
           const idx = queueItem.dataset.puIndex !== undefined ? Number(queueItem.dataset.puIndex) : null;
           if (isTrackUri(uri)) {
-            void playTrackUri(uri, { contextUri: ctxUri, index: idx });
+            if (queueItem.dataset.puPlayable === "true") {
+              void playNativeInContext(uri, ctxUri, idx);
+            } else {
+              void playTrackUri(uri, { contextUri: ctxUri, index: idx });
+            }
           }
           return;
         }
@@ -3166,7 +3329,7 @@
     if (!saved?.meta?.uri || !isTrackUri(saved.meta.uri)) return;
     if (Date.now() - (Number(saved.savedAt) || 0) > 30 * 24 * 60 * 60 * 1000) return;
 
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 60; i++) {
       if (activeSession) return;
       if (ensurePlaybarMirrors()) break;
       await new Promise((r) => setTimeout(r, 200));
