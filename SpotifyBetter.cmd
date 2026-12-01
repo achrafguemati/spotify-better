@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 title Spotify Better - Spicetify Clean Update
 
-set "APP_VERSION=1.1.1"
+set "APP_VERSION=1.0.0"
 
 set "LOCAL_PS=%~dp0SpotUpdate.ps1"
 set "APPDATA_PS=%APPDATA%\spicetify\SpotUpdate.ps1"
@@ -29,9 +29,8 @@ if /I "%ARG%"=="--force"   goto arg_force
 if /I "%ARG%"=="status"    goto arg_status
 if /I "%ARG%"=="check"     goto arg_status
 if /I "%ARG%"=="repair"    goto arg_repair
-if /I "%ARG%"=="sync"       goto arg_sync
-if /I "%ARG%"=="extensions" goto arg_extensions
-if /I "%ARG%"=="logs"       goto arg_logs
+if /I "%ARG%"=="sync"      goto arg_sync
+if /I "%ARG%"=="logs"      goto arg_logs
 if /I "%ARG%"=="help"      goto arg_help
 if /I "%ARG%"=="--help"    goto arg_help
 if /I "%ARG%"=="-h"        goto arg_help
@@ -59,10 +58,6 @@ goto parse_args
 set "COMMAND=repair"
 goto parse_args
 
-:arg_extensions
-set "COMMAND=extensions"
-goto parse_args
-
 :arg_logs
 set "COMMAND=logs"
 goto parse_args
@@ -82,9 +77,8 @@ if not defined PS_UPDATER goto no_ps
 if /I "%COMMAND%"=="help"   goto cmd_help
 if /I "%COMMAND%"=="status" goto cmd_status
 if /I "%COMMAND%"=="repair" goto cmd_repair
-if /I "%COMMAND%"=="sync"       goto cmd_sync
-if /I "%COMMAND%"=="extensions" goto cmd_extensions
-if /I "%COMMAND%"=="logs"       goto cmd_logs
+if /I "%COMMAND%"=="sync"   goto cmd_sync
+if /I "%COMMAND%"=="logs"   goto cmd_logs
 if /I "%COMMAND%"=="update" goto cmd_update
 
 echo   [ERROR] Unknown command: %COMMAND%
@@ -171,24 +165,6 @@ echo   [HINT]  Details: "%LOG_FILE%"
 goto finish_fail
 
 :: ---------------------------------------------------------------
-:: extensions
-:: ---------------------------------------------------------------
-:cmd_extensions
-call :ensure_spicetify
-if errorlevel 1 goto no_spicetify
-
-echo   [INFO] Installing/updating Spotify Better companion extensions in Marketplace...
-echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%PS_UPDATER%" -InstallExtensions -AllowRestart %EXTRA_ARGS%
-set "RC=%errorlevel%"
-echo.
-if "%RC%"=="0" goto launch
-
-echo   [ERROR] Companion extension setup failed with exit code %RC%.
-echo   [HINT]  Details: "%LOG_FILE%"
-goto finish_fail
-
-:: ---------------------------------------------------------------
 :: logs
 :: ---------------------------------------------------------------
 :cmd_logs
@@ -210,7 +186,6 @@ echo     update      Check, update and repair Spicetify (default)
 echo     status      Show a health report. Changes nothing.
 echo     repair      Force a clean re-apply of the current setup
 echo     sync        Refresh the Marketplace settings backup
-echo     extensions  Install or update Play Unavailable and Open in YouTube
 echo     logs        Open the log file
 echo     help        Show this message
 echo.
