@@ -598,41 +598,26 @@ function Sync-MarketplaceRestoreFile {
         return;
     }
 
-    function computeMissing(getVal) {
-        const missing = {};
-        let hasMissing = false;
-
-        for (const listKey of LIST_KEYS) {
-            const bArr = safeParseArray(backupItems[listKey]);
-            if (bArr.length === 0) continue;
-            const cArr = safeParseArray(getVal(listKey));
-            const merged = cArr.slice();
-            let listChanged = false;
-            for (const itemKey of bArr) {
-                if (!merged.includes(itemKey)) {
-                    merged.push(itemKey);
-                    listChanged = true;
-                }
-                if (typeof backupItems[itemKey] === "string" && getVal(itemKey) === null) {
-                    missing[itemKey] = backupItems[itemKey];
-                    hasMissing = true;
-                }
-            }
-            if (listChanged) {
-                missing[listKey] = JSON.stringify(merged);
-                hasMissing = true;
-            }
+    function computeMissing(getVal, existingKeys) {
+        // Only restore when Marketplace storage was wiped (all installed-list keys and installed items are gone).
+        // If the user uninstalled extensions in Marketplace (even down to "[]"), keep their changes intact.
+        const hasAnyList = LIST_KEYS.some(function (k) {
+            return getVal(k) !== null;
+        });
+        const hasAnyInstalledEntry = existingKeys.some(function (k) {
+            return k.startsWith("marketplace:installed:");
+        });
+        if (hasAnyList || hasAnyInstalledEntry) {
+            return null;
         }
 
+        const restoreAll = {};
+        let count = 0;
         for (const k of backupKeys) {
-            if (k.startsWith("marketplace:installed:") || LIST_KEYS.includes(k)) continue;
-            if (getVal(k) === null) {
-                missing[k] = backupItems[k];
-                hasMissing = true;
-            }
+            restoreAll[k] = backupItems[k];
+            count++;
         }
-
-        return hasMissing ? missing : null;
+        return count > 0 ? restoreAll : null;
     }
 
     async function hasMarketplaceDb() {
@@ -728,7 +713,7 @@ function Sync-MarketplaceRestoreFile {
         if (idbMap) {
             const missing = computeMissing(function (k) {
                 return idbMap.has(k) ? idbMap.get(k) : null;
-            });
+            }, Array.from(idbMap.keys()));
             if (!missing) {
                 return;
             }
@@ -746,7 +731,7 @@ function Sync-MarketplaceRestoreFile {
         }
     }
 
-    const lsMissing = computeMissing(function (k) { return localStorage.getItem(k); });
+    const lsMissing = computeMissing(function (k) { return localStorage.getItem(k); }, Object.keys(localStorage));
     if (!lsMissing) {
         return;
     }
@@ -940,7 +925,8 @@ try {
             if ($liveData) {
                 $liveSorted = ConvertTo-SortedHashtable $liveData
                 $liveCount = Get-BackupExtCount $liveSorted
-                if ($liveCount -ge $backupExtCount) {
+                $hasLiveLedger = $liveSorted.Contains('marketplace:installed-extensions') -or $liveSorted.Contains('marketplace:installed-themes') -or $liveSorted.Contains('marketplace:installed-snippets')
+                if ($liveCount -ge $backupExtCount -or ($SyncMarketplace -and $hasLiveLedger)) {
                     $jsonOut = ($liveSorted | ConvertTo-Json -Depth 10) + "`n"
                     Write-Utf8Text -Path $script:MarketplaceBackup -Content $jsonOut
                     $backupMap = $liveSorted
