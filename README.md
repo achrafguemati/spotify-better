@@ -105,7 +105,7 @@ Exit `0` means healthy, `10` means it would repair on next launch.
 
 - Un-greys unavailable tracks across playlists, albums, Liked Songs, and search results, swaps the padlock icon for a play triangle, adds a subtle green availability indicator, and highlights only the currently playing track in green.
 - Syncs the active track into Queue **Now playing**, splices upcoming unavailable tracks into **Next from**, and supports hover play/pause, `...` menu, and full native right-click context menus.
-- Drives Spotify's native bottom Playbar layout (clickable cover art & artist links, Save to Liked Songs toggle, Play/Pause, Next/Previous without skipping unavailable tracks, glitch-free timeline scrubbing + stall watchdog, `hd720` audio quality lock, Spotify-matched volume normalization curve, automatic session resume on restart, Repeat One/Context, Spacebar, and right-click → **Play Unavailable Track**).
+- Plays tracks ad-free via direct WebM Opus `<audio>` streaming (with `youtube-nocookie.com` Ad-Shield fallback and strict title matching so ads or unrelated tracks never play) inside Spotify's native bottom Playbar layout (clickable cover art & artist links, Save to Liked Songs toggle, Play/Pause, Next/Previous without skipping unavailable tracks, glitch-free timeline scrubbing + stall watchdog, Spotify-matched volume normalization curve, durable IndexedDB session resume across restarts, Repeat One/Context, Spacebar, and right-click → **Play Unavailable Track**).
 
 Install from **Spicetify Marketplace** (recommended so it appears under **Installed**):
 

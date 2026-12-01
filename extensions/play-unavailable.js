@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.7.1";
+  const VERSION = "1.8.2";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -93,12 +93,19 @@
   const metadataCache = new Map();
   const contextTrackCache = new Map();
   const ytCandidateCache = new Map();
+  const directAudioCache = new Map();
   const failedVideoIds = new Set();
 
   let contextMenuRegistered = false;
   let routeListenerAttached = false;
   let playerSyncAttached = false;
   let barMirrors = null;
+  let playbackMode = "none"; // "none" | "audio" | "iframe"
+  let audioEl = null;
+  let audioLoadSeq = 0;
+  let currentLoudnessDb = null;
+  let adShieldMuted = false;
+  let adShieldTimer = null;
   let ytHost = null;
   let ytFrame = null;
   let ytReady = false;
@@ -812,6 +819,7 @@
     else if (cand.duration < 45) score -= 180;
     else if (targetDurSec > 0 && targetDurSec < 480 && cand.duration > 900) score -= 140;
 
+    let titleMatched = true;
     if (targetTitle) {
       if (normCandTitle === targetTitle) score += 80;
       else if (
@@ -825,7 +833,10 @@
           (w) => normCandTitle.includes(w) || spacelessCandTitle.includes(w)
         ).length;
         if (words.length) score += Math.round((hits / words.length) * 45);
-        if (hits === 0) score -= 90;
+        if (hits === 0) {
+          score -= 260;
+          titleMatched = false;
+        }
       }
     }
 
@@ -878,6 +889,7 @@
       score += Math.min(14, Math.round(Math.log10(cand.views + 1) * 2.2));
     }
 
+    cand._titleMatched = titleMatched;
     return score;
   }
 
@@ -909,10 +921,11 @@
       if (byId.size >= 5) break;
     }
 
-    const ranked = Array.from(byId.values())
+    const scored = Array.from(byId.values())
       .map((cand) => ({ ...cand, score: scoreYouTubeCandidate(cand, meta) }))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 6);
+      .sort((a, b) => b.score - a.score);
+    const titleMatchedOnly = scored.filter((c) => c._titleMatched !== false);
+    const ranked = (titleMatchedOnly.length ? titleMatchedOnly : scored).slice(0, 6);
 
     if (ranked.length) ytCandidateCache.set(meta.uri, ranked);
     return ranked;
@@ -1435,17 +1448,54 @@
     return Math.max(1, Math.min(100, Math.round(Math.pow(v, 1.35) * 100 * normFactor)));
   }
 
+  function computeMatchedAudioGain(rawSpotifyFraction) {
+    const v = Math.min(1, Math.max(0, Number(rawSpotifyFraction) || 0));
+    if (v <= 0) return 0;
+    const normFactor = !spotifyNormEnabled
+      ? 0.92
+      : spotifyNormLevel === 0
+      ? 0.38
+      : spotifyNormLevel === 2
+      ? 0.72
+      : 0.5;
+    let gain = Math.pow(v, 1.55) * normFactor;
+    if (spotifyNormEnabled && typeof currentLoudnessDb === "number" && Number.isFinite(currentLoudnessDb)) {
+      const targetRelDb = spotifyNormLevel === 0 ? -9 : spotifyNormLevel === 2 ? 3 : 0;
+      const trackAdj = Math.pow(10, (targetRelDb - currentLoudnessDb) / 20);
+      gain *= Math.min(1.35, Math.max(0.35, trackAdj));
+    }
+    return Math.min(1, Math.max(0.01, gain));
+  }
+
   function syncSpotifyVolumeToYt(force = false) {
-    if (!ytFrame || !activeSession) return;
+    if (!activeSession || (playbackMode === "none" && !ytFrame && !audioEl)) return;
     refreshSpotifyNormSettings();
-    let vol = computeMatchedYtVolume(0.54);
+    let rawFrac = 0.54;
     let muted = false;
     try {
       const v = Spicetify?.Player?.getVolume?.();
-      if (typeof v === "number" && Number.isFinite(v)) vol = computeMatchedYtVolume(v);
+      if (typeof v === "number" && Number.isFinite(v)) rawFrac = v;
       muted = Boolean(Spicetify?.Player?.getMute?.());
     } catch {}
 
+    if (playbackMode === "audio" && audioEl) {
+      const gain = computeMatchedAudioGain(rawFrac);
+      const isMutedNow = muted || rawFrac <= 0;
+      if (force || isMutedNow !== lastMuted || Math.abs(gain - audioEl.volume) > 0.005) {
+        lastMuted = isMutedNow;
+        lastVolume = Math.round(gain * 100);
+        audioEl.muted = isMutedNow;
+        audioEl.volume = gain;
+      }
+      return;
+    }
+
+    if (!ytFrame) return;
+    const vol = computeMatchedYtVolume(rawFrac);
+    if (adShieldMuted) {
+      postYtCommand("mute");
+      return;
+    }
     if (force || muted !== lastMuted) {
       lastMuted = muted;
       postYtCommand(muted || vol === 0 ? "mute" : "unMute");
@@ -1608,7 +1658,17 @@
       lastClockBaseAt = Date.now();
       lastProgressAdvanceAt = Date.now();
       updateProgressUi();
-      if (!ytFrame && activeSession?.candidates?.length) {
+      if (playbackMode === "audio" && audioEl && audioEl.src) {
+        try {
+          if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+            audioEl.currentTime = Math.min(audioEl.duration, targetSec);
+          } else {
+            pendingStartSec = targetSec;
+          }
+        } catch {
+          pendingStartSec = targetSec;
+        }
+      } else if (!ytFrame && activeSession?.candidates?.length) {
         pendingStartSec = targetSec;
       } else if (ytReady) {
         postYtCommand("seekTo", [targetSec, true]);
@@ -1675,30 +1735,86 @@
     }
   }
 
+  let _puDbPromise = null;
+  function getSessionDb() {
+    if (_puDbPromise) return _puDbPromise;
+    _puDbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open("play-unavailable-db", 2);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("state")) db.createObjectStore("state");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return _puDbPromise;
+  }
+
+  function idbWriteLastSession(payload) {
+    void getSessionDb().then((db) => {
+      if (!db) return;
+      try {
+        const tx = db.transaction("state", "readwrite");
+        tx.objectStore("state").put(payload, STORAGE_LAST_SESSION);
+      } catch {}
+    });
+  }
+
+  function idbClearLastSession() {
+    void getSessionDb().then((db) => {
+      if (!db) return;
+      try {
+        const tx = db.transaction("state", "readwrite");
+        tx.objectStore("state").delete(STORAGE_LAST_SESSION);
+      } catch {}
+    });
+  }
+
+  async function idbReadLastSession() {
+    const db = await getSessionDb();
+    if (!db) return null;
+    return await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("state", "readonly");
+        const req = tx.objectStore("state").get(STORAGE_LAST_SESSION);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
   function persistLastSession(force = false) {
     if (!activeSession?.meta?.uri) return;
     const now = Date.now();
-    if (!force && now - lastPersistAt < 1400) return;
+    if (!force && now - lastPersistAt < 1200) return;
     lastPersistAt = now;
+    const payload = {
+      meta: activeSession.meta,
+      contextUri: activeSession.contextUri || null,
+      index: typeof activeSession.index === "number" ? activeSession.index : null,
+      currentTime: Math.max(0, Math.floor(ytCurrentTime || 0)),
+      duration: Math.max(0, Math.round(ytDuration || (activeSession.meta.durationMs || 0) / 1000)),
+      candidates: (activeSession.candidates || []).slice(0, 6),
+      candIndex: activeSession.candIndex || 0,
+      savedAt: now,
+    };
     try {
-      const payload = {
-        meta: activeSession.meta,
-        contextUri: activeSession.contextUri || null,
-        index: typeof activeSession.index === "number" ? activeSession.index : null,
-        currentTime: Math.max(0, Math.floor(ytCurrentTime || 0)),
-        duration: Math.max(0, Math.round(ytDuration || (activeSession.meta.durationMs || 0) / 1000)),
-        candidates: (activeSession.candidates || []).slice(0, 6),
-        candIndex: activeSession.candIndex || 0,
-        savedAt: now,
-      };
       localStorage.setItem(STORAGE_LAST_SESSION, JSON.stringify(payload));
     } catch {}
+    idbWriteLastSession(payload);
   }
 
   function clearLastSession() {
     try {
       localStorage.removeItem(STORAGE_LAST_SESSION);
     } catch {}
+    idbClearLastSession();
   }
 
   function clearPlaybackTimers() {
@@ -1708,19 +1824,43 @@
     progressTickTimer = null;
     clearTimeout(errorFallbackTimer);
     errorFallbackTimer = null;
+    clearTimeout(adShieldTimer);
+    adShieldTimer = null;
     clearInterval(volumeSyncTimer);
     volumeSyncTimer = null;
   }
 
-  function stopPlayback(clearSaved = true) {
+  function teardownEngines() {
     clearPlaybackTimers();
+    audioLoadSeq++;
+    adShieldMuted = false;
+    currentLoudnessDb = null;
+    playbackMode = "none";
+    if (audioEl) {
+      try {
+        audioEl.pause();
+        audioEl.removeAttribute("src");
+        audioEl.load();
+      } catch {}
+    }
     if (ytFrame) {
       ytFrame.remove();
       ytFrame = null;
     }
     ytReady = false;
-    ytPlaying = false;
     lastYtState = -1;
+  }
+
+  function hasActiveEngine() {
+    return (
+      (playbackMode === "audio" && Boolean(audioEl?.src)) ||
+      (playbackMode === "iframe" && Boolean(ytFrame))
+    );
+  }
+
+  function stopPlayback(clearSaved = true) {
+    teardownEngines();
+    ytPlaying = false;
     ytCurrentTime = 0;
     ytDuration = 0;
     lastClockBaseSec = 0;
@@ -1742,13 +1882,40 @@
     } catch {}
   }
 
+  function handlePlaybackEnded() {
+    if (!activeSession) return;
+    const repeatMode = Number(Spicetify?.Player?.getRepeat?.()) || 0;
+    if (repeatMode === 2) {
+      ytCurrentTime = 0;
+      lastClockBaseSec = 0;
+      lastClockBaseAt = Date.now();
+      lastProgressAdvanceAt = Date.now();
+      ytPlaying = true;
+      updateProgressUi();
+      updatePlayButtonUi();
+      if (playbackMode === "audio" && audioEl) {
+        audioEl.currentTime = 0;
+        void audioEl.play().catch(() => {});
+      } else {
+        postYtCommand("seekTo", [0, true]);
+        postYtCommand("playVideo");
+      }
+      return;
+    }
+    void stepContextTrack(1, true);
+  }
+
   function togglePlayPause() {
     if (!activeSession) return;
     if (ytPlaying) {
       ytPlaying = false;
       updatePlayButtonUi();
       refreshRowActiveStates();
-      postYtCommand("pauseVideo");
+      if (playbackMode === "audio" && audioEl) {
+        audioEl.pause();
+      } else {
+        postYtCommand("pauseVideo");
+      }
       persistLastSession(true);
     } else {
       pauseNativeSpotify();
@@ -1756,7 +1923,7 @@
       lastProgressAdvanceAt = Date.now();
       updatePlayButtonUi();
       refreshRowActiveStates();
-      if (!ytFrame) {
+      if (!hasActiveEngine()) {
         pendingStartSec = ytCurrentTime || pendingStartSec || 0;
         if (activeSession.candidates?.length) {
           const cand =
@@ -1764,7 +1931,7 @@
           if (cand) loadYouTubeCandidate(cand);
         } else {
           void findYouTubeCandidates(activeSession.meta).then((cands) => {
-            if (!activeSession || ytFrame) return;
+            if (!activeSession || hasActiveEngine()) return;
             activeSession.candidates = cands || [];
             activeSession.candIndex = 0;
             if (activeSession.candidates.length) {
@@ -1772,6 +1939,8 @@
             }
           });
         }
+      } else if (playbackMode === "audio" && audioEl) {
+        void audioEl.play().catch(() => {});
       } else {
         postYtCommand("playVideo");
       }
@@ -1784,7 +1953,28 @@
     progressTickTimer = setInterval(() => {
       if (!activeSession) return;
       const now = Date.now();
-      if (ytPlaying && ytReady && lastYtState === 1 && !isSeeking && now >= seekLockUntil) {
+
+      if (playbackMode === "audio" && audioEl) {
+        if (ytPlaying && !audioEl.paused && !isSeeking && now >= seekLockUntil) {
+          if (Number.isFinite(audioEl.currentTime)) {
+            ytCurrentTime = audioEl.currentTime;
+            updateProgressUi();
+            persistLastSession(false);
+          }
+        }
+        if (!ytPlaying) return;
+        const curCand = activeSession.candidates?.[activeSession.candIndex];
+        const idleSinceLoad = now - loadStartedAt;
+        const idleSinceAdvance = now - Math.max(loadStartedAt, lastProgressAdvanceAt);
+        if (idleSinceAdvance > 8000 && !isSeeking && curCand) {
+          loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
+        } else if (!ytReady && idleSinceLoad > 8000 && curCand) {
+          loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
+        }
+        return;
+      }
+
+      if (ytPlaying && ytReady && lastYtState === 1 && !adShieldMuted && !isSeeking && now >= seekLockUntil) {
         const drift = Math.min(1.25, Math.max(0, (now - lastClockBaseAt) / 1000));
         const est = ytDuration > 0 ? Math.min(ytDuration, lastClockBaseSec + drift) : lastClockBaseSec + drift;
         if (est > ytCurrentTime + 0.08) {
@@ -1810,25 +2000,133 @@
         postYtCommand("playVideo");
       }
 
-      if (ytReady && idleSinceAdvance > 9500 && !isSeeking) {
+      if (ytReady && !adShieldMuted && idleSinceAdvance > 9500 && !isSeeking) {
         if (curCand?.videoId) failedVideoIds.add(curCand.videoId);
         switchCandidate(1);
       }
     }, 250);
   }
 
-  function loadYouTubeCandidate(cand) {
-    const mirrors = ensurePlaybarMirrors();
-    const host = ensureYtHost();
-    clearPlaybackTimers();
-    if (ytFrame) {
-      ytFrame.remove();
-      ytFrame = null;
+  async function resolveDirectAudioStream(videoId) {
+    const cached = directAudioCache.get(videoId);
+    if (cached && Date.now() - cached.fetchedAt < 20 * 60 * 1000) {
+      return cached;
     }
 
-    const startAt = Math.max(0, Math.floor(pendingStartSec || 0));
+    const tryInstance = async (baseUrl) => {
+      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 2500);
+      const fmts = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
+      const webmAudios = fmts
+        .filter((f) => f?.url && String(f.type || "").toLowerCase().includes("audio/webm"))
+        .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+      const picked = webmAudios.find((f) => String(f.itag) === "251") || webmAudios[0];
+      if (!picked?.url) throw new Error("No WebM Opus stream");
+      return {
+        url: picked.url,
+        duration: Number(data?.lengthSeconds) || 0,
+        loudnessDb: typeof data?.loudnessDb === "number" ? data.loudnessDb : null,
+        fetchedAt: Date.now(),
+      };
+    };
+
+    try {
+      const res = await Promise.any(INVIDIOUS_INSTANCES.map((inst) => tryInstance(inst)));
+      directAudioCache.set(videoId, res);
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  function ensureAudioEl() {
+    if (audioEl) return audioEl;
+    const a = document.createElement("audio");
+    a.preload = "auto";
+    a.style.display = "none";
+
+    a.addEventListener("loadedmetadata", () => {
+      if (playbackMode !== "audio" || !activeSession) return;
+      if (Number.isFinite(a.duration) && a.duration > 0) {
+        ytDuration = a.duration;
+        if (!isSeeking) updateProgressUi();
+      }
+      if (pendingStartSec > 0) {
+        const jump = Math.min(a.duration || pendingStartSec, pendingStartSec);
+        pendingStartSec = 0;
+        seekLockUntil = Date.now() + 700;
+        try {
+          a.currentTime = jump;
+        } catch {}
+      }
+    });
+
+    a.addEventListener("canplay", () => {
+      if (playbackMode !== "audio" || !activeSession) return;
+      ytReady = true;
+      lastProgressAdvanceAt = Date.now();
+      syncSpotifyVolumeToYt(true);
+      if (ytPlaying && a.paused) {
+        void a.play().catch(() => {
+          const cand = activeSession?.candidates?.[activeSession.candIndex];
+          if (cand) loadNoCookieIframe(cand, Math.floor(ytCurrentTime || pendingStartSec || 0));
+        });
+      }
+    });
+
+    a.addEventListener("playing", () => {
+      if (playbackMode !== "audio" || !activeSession) return;
+      ytReady = true;
+      ytPlaying = true;
+      lastProgressAdvanceAt = Date.now();
+      pauseNativeSpotify();
+      updatePlayButtonUi();
+      refreshRowActiveStates();
+    });
+
+    a.addEventListener("timeupdate", () => {
+      if (playbackMode !== "audio" || !activeSession) return;
+      const now = Date.now();
+      if (isSeeking || now < seekLockUntil) return;
+      if (a.currentTime > ytCurrentTime + 0.04) {
+        lastProgressAdvanceAt = now;
+      }
+      ytCurrentTime = a.currentTime;
+      lastClockBaseSec = a.currentTime;
+      lastClockBaseAt = now;
+      updateProgressUi();
+      persistLastSession(false);
+    });
+
+    a.addEventListener("ended", () => {
+      if (playbackMode !== "audio" || !activeSession) return;
+      handlePlaybackEnded();
+    });
+
+    a.addEventListener("error", () => {
+      if (playbackMode !== "audio" || !activeSession) return;
+      const cand = activeSession.candidates?.[activeSession.candIndex];
+      if (cand) {
+        loadNoCookieIframe(cand, Math.floor(ytCurrentTime || pendingStartSec || 0));
+      } else {
+        switchCandidate(1);
+      }
+    });
+
+    document.body.appendChild(a);
+    audioEl = a;
+    return a;
+  }
+
+  function loadNoCookieIframe(cand, startOverride = null) {
+    const mirrors = ensurePlaybarMirrors();
+    const host = ensureYtHost();
+    teardownEngines();
+
+    const startAt = Math.max(0, Math.floor(startOverride !== null ? startOverride : pendingStartSec || 0));
+    playbackMode = "iframe";
     ytReady = false;
     lastYtState = -1;
+    adShieldMuted = false;
     ytCurrentTime = startAt;
     ytDuration = Number(cand.duration) || Math.round((activeSession?.meta?.durationMs || 0) / 1000);
     lastClockBaseSec = startAt;
@@ -1850,7 +2148,7 @@
     ifr.referrerPolicy = "strict-origin-when-cross-origin";
     const startParam = startAt > 0 ? `&start=${startAt}` : "";
     ifr.src =
-      `https://www.youtube.com/embed/${encodeURIComponent(cand.videoId)}` +
+      `https://www.youtube-nocookie.com/embed/${encodeURIComponent(cand.videoId)}` +
       `?autoplay=${ytPlaying ? "1" : "0"}&enablejsapi=1&playsinline=1&rel=0&vq=hd720&iv_load_policy=3&fs=0&disablekb=1&modestbranding=1${startParam}&origin=${encodeURIComponent(location.origin)}`;
 
     let listenAttempts = 0;
@@ -1884,6 +2182,73 @@
     startProgressWatchdog();
   }
 
+  function loadYouTubeCandidate(cand) {
+    const mirrors = ensurePlaybarMirrors();
+    const mySeq = ++audioLoadSeq;
+    clearPlaybackTimers();
+    if (ytFrame) {
+      ytFrame.remove();
+      ytFrame = null;
+    }
+    if (audioEl) {
+      try {
+        audioEl.pause();
+        audioEl.removeAttribute("src");
+        audioEl.load();
+      } catch {}
+    }
+
+    const startAt = Math.max(0, Math.floor(pendingStartSec || 0));
+    playbackMode = "audio";
+    adShieldMuted = false;
+    currentLoudnessDb = null;
+    ytReady = false;
+    lastYtState = -1;
+    ytCurrentTime = startAt;
+    ytDuration = Number(cand.duration) || Math.round((activeSession?.meta?.durationMs || 0) / 1000);
+    lastClockBaseSec = startAt;
+    lastClockBaseAt = Date.now();
+    lastProgressAdvanceAt = Date.now();
+    loadStartedAt = Date.now();
+    lastVolume = -1;
+    lastMuted = null;
+
+    if (mirrors) {
+      updateProgressUi();
+      updatePlayButtonUi();
+    }
+    refreshRowActiveStates();
+
+    void resolveDirectAudioStream(cand.videoId).then((streamInfo) => {
+      if (mySeq !== audioLoadSeq || !activeSession) return;
+      if (activeSession.candidates?.[activeSession.candIndex]?.videoId !== cand.videoId) return;
+
+      if (!streamInfo?.url) {
+        loadNoCookieIframe(cand, startAt);
+        return;
+      }
+
+      currentLoudnessDb = streamInfo.loudnessDb;
+      if (streamInfo.duration > 0) ytDuration = streamInfo.duration;
+      pendingStartSec = startAt;
+      loadStartedAt = Date.now();
+      lastProgressAdvanceAt = Date.now();
+
+      const a = ensureAudioEl();
+      playbackMode = "audio";
+      syncSpotifyVolumeToYt(true);
+      a.src = streamInfo.url;
+      volumeSyncTimer = setInterval(() => syncSpotifyVolumeToYt(false), 250);
+      startProgressWatchdog();
+
+      if (ytPlaying) {
+        void a.play().catch(() => {
+          // Wait for canplay or fall back cleanly on watchdog/error
+        });
+      }
+    });
+  }
+
   function switchCandidate(delta) {
     if (!activeSession?.candidates?.length) return;
     let next = activeSession.candIndex + delta;
@@ -1907,7 +2272,7 @@
 
   function handleYouTubeMessage(ev) {
     if (!ev.origin?.includes("youtube")) return;
-    if (!activeSession || !ytFrame || ev.source !== ytFrame.contentWindow) return;
+    if (!activeSession || playbackMode !== "iframe" || !ytFrame || ev.source !== ytFrame.contentWindow) return;
 
     let msg;
     try {
@@ -1916,6 +2281,37 @@
       return;
     }
     if (!msg || typeof msg !== "object") return;
+
+    const curCand = activeSession.candidates?.[activeSession.candIndex];
+
+    const checkAdShield = (infoObj) => {
+      if (!infoObj || typeof infoObj !== "object" || !curCand?.videoId) return;
+      const reportedId = infoObj.videoData?.video_id;
+      const reportedDur = Number(infoObj.duration) || 0;
+      const expectedDur = Number(curCand.duration) || 0;
+      const idMismatch = Boolean(reportedId && reportedId !== curCand.videoId);
+      const shortAdDur =
+        reportedDur > 0 && expectedDur > 60 && reportedDur < Math.min(95, expectedDur * 0.55);
+
+      if (idMismatch || shortAdDur) {
+        if (!adShieldMuted) {
+          adShieldMuted = true;
+          postYtCommand("mute");
+          clearTimeout(adShieldTimer);
+          adShieldTimer = setTimeout(() => {
+            if (adShieldMuted && playbackMode === "iframe" && activeSession) {
+              if (curCand.videoId) failedVideoIds.add(curCand.videoId);
+              switchCandidate(1);
+            }
+          }, 1800);
+        }
+      } else if (adShieldMuted && reportedId && reportedId === curCand.videoId && (!expectedDur || reportedDur >= expectedDur * 0.6)) {
+        adShieldMuted = false;
+        clearTimeout(adShieldTimer);
+        adShieldTimer = null;
+        syncSpotifyVolumeToYt(true);
+      }
+    };
 
     if (msg.event === "onReady") {
       ytReady = true;
@@ -1936,7 +2332,7 @@
     }
 
     if (msg.event === "onError" || (msg.event === "infoDelivery" && msg.info?.errorCode)) {
-      const badId = activeSession.candidates?.[activeSession.candIndex]?.videoId;
+      const badId = curCand?.videoId;
       if (badId) failedVideoIds.add(badId);
       clearTimeout(errorFallbackTimer);
       errorFallbackTimer = setTimeout(() => switchCandidate(1), 220);
@@ -1958,20 +2354,8 @@
       } else if (st === 3) {
         ytPlaying = true;
       } else if (st === 0 && activeSession) {
-        const repeatMode = Number(Spicetify?.Player?.getRepeat?.()) || 0;
-        if (repeatMode === 2) {
-          ytCurrentTime = 0;
-          lastClockBaseSec = 0;
-          lastClockBaseAt = Date.now();
-          lastProgressAdvanceAt = Date.now();
-          ytPlaying = true;
-          updateProgressUi();
-          updatePlayButtonUi();
-          postYtCommand("seekTo", [0, true]);
-          postYtCommand("playVideo");
-          return;
-        }
-        void stepContextTrack(1, true);
+        if (adShieldMuted) return;
+        handlePlaybackEnded();
         return;
       }
       updatePlayButtonUi();
@@ -1986,9 +2370,13 @@
     const info = msg.info;
     if (!info || typeof info !== "object") return;
 
+    checkAdShield(info);
+
     if (typeof info.playerState === "number") {
       applyPlayerState(info.playerState);
     }
+
+    if (adShieldMuted) return;
 
     if (typeof info.duration === "number" && info.duration > 0) {
       ytDuration = info.duration;
@@ -2232,13 +2620,7 @@
     const mirrors = ensurePlaybarMirrors();
     if (!mirrors) return false;
 
-    clearPlaybackTimers();
-    if (ytFrame) {
-      ytFrame.remove();
-      ytFrame = null;
-    }
-    ytReady = false;
-    lastYtState = -1;
+    teardownEngines();
 
     mirrors.cover.src = meta.cover || "";
     mirrors.title.textContent = meta.name || "Loading…";
@@ -2275,11 +2657,7 @@
   async function playTrackUri(uri, opts = {}) {
     if (!isTrackUri(uri)) return;
 
-    if (activeSession?.meta?.uri === uri && ytFrame && opts.allowToggle) {
-      togglePlayPause();
-      return;
-    }
-    if (activeSession?.meta?.uri === uri && !ytFrame && opts.allowToggle) {
+    if (activeSession?.meta?.uri === uri && opts.allowToggle) {
       togglePlayPause();
       return;
     }
@@ -2306,8 +2684,13 @@
 
     applyImmediatePlaybarSession(meta, contextUri, index);
 
-    const [spotifyAlt, rawCandidates] = await Promise.all([
+    const fastSpotifyAlt = Promise.race([
       findPlayableSpotifyMatch(meta).catch(() => null),
+      new Promise((resolve) => setTimeout(() => resolve(null), 1100)),
+    ]);
+
+    const [spotifyAlt, rawCandidates] = await Promise.all([
+      fastSpotifyAlt,
       findYouTubeCandidates(meta).catch(() => []),
     ]);
     if (reqId !== playRequestSeq) return;
@@ -2768,25 +3151,32 @@
   }
 
   async function restoreLastSessionOnStartup() {
-    let saved = null;
+    let lsSaved = null;
     try {
       const raw = localStorage.getItem(STORAGE_LAST_SESSION);
-      if (raw) saved = JSON.parse(raw);
+      if (raw) lsSaved = JSON.parse(raw);
     } catch {}
+    const idbSaved = await idbReadLastSession().catch(() => null);
+    const saved =
+      lsSaved && idbSaved
+        ? (Number(idbSaved.savedAt) || 0) > (Number(lsSaved.savedAt) || 0)
+          ? idbSaved
+          : lsSaved
+        : idbSaved || lsSaved;
     if (!saved?.meta?.uri || !isTrackUri(saved.meta.uri)) return;
     if (Date.now() - (Number(saved.savedAt) || 0) > 30 * 24 * 60 * 60 * 1000) return;
 
     for (let i = 0; i < 30; i++) {
       if (activeSession) return;
-      if (Spicetify?.Player?.data?.isPaused === false) {
-        clearLastSession();
-        return;
-      }
       if (ensurePlaybarMirrors()) break;
       await new Promise((r) => setTimeout(r, 200));
     }
 
-    if (activeSession || Spicetify?.Player?.data?.isPaused === false) return;
+    if (activeSession) return;
+    if (Spicetify?.Player?.data?.isPaused === false) {
+      clearLastSession();
+      return;
+    }
 
     metadataCache.set(saved.meta.uri, saved.meta);
     if (saved.contextUri) preloadContext(saved.contextUri);
