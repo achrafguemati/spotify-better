@@ -97,6 +97,29 @@ Exit `0` means healthy, `10` means it would repair on next launch.
 
 ---
 
+## Extensions included
+
+### Open in YouTube
+
+`extensions/open-in-youtube.js` adds two items to the track right-click menu:
+
+- **Open in YouTube**
+- **Open in YouTube Music**
+
+It opens a plain YouTube search for "artist + title" in your browser. No API key, no quota, no account. One metadata read per click, and up to 8 tracks at once.
+
+This is deliberately different from key-based extensions: those look up a real video ID through the YouTube Data API (100 quota units per search, ~100 clicks/day). A search URL needs nothing and never hits a quota — slightly less precise, but it always works.
+
+Install it manually:
+
+```
+copy extensions\open-in-youtube.js "%APPDATA%\spicetify\Extensions\"
+```
+
+Then add `open-in-youtube.js` to the `extensions` value in `%APPDATA%\spicetify\config-xpui.ini` (pipe-separated), and run `spicetify apply` with Spotify closed.
+
+---
+
 ## Verification
 
 `SpotifyBetter.cmd status` ends with a single machine-checkable verdict:
