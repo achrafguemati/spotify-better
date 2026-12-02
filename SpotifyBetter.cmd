@@ -233,6 +233,17 @@ if exist "%SPICETIFY_BIN%" (
     exit /b 0
 )
 
+set "SPICETIFY_INSTALL_ERROR=INSTALL"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()); if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 }; exit 0 } catch { exit 2 }"
+if errorlevel 2 (
+    set "SPICETIFY_INSTALL_ERROR=CHECK"
+    exit /b 1
+)
+if errorlevel 1 (
+    set "SPICETIFY_INSTALL_ERROR=ADMIN"
+    exit /b 1
+)
+
 echo   [INFO] Spicetify CLI not found. Installing from the official source...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -useb https://raw.githubusercontent.com/spicetify/cli/main/install.ps1 | iex"
 if exist "%SPICETIFY_BIN%" (
@@ -251,8 +262,20 @@ echo           or reinstall Spicetify so that %%APPDATA%%\spicetify\SpotUpdate.p
 goto finish_fail
 
 :no_spicetify
+if /I "%SPICETIFY_INSTALL_ERROR%"=="ADMIN" goto no_spicetify_admin
+if /I "%SPICETIFY_INSTALL_ERROR%"=="CHECK" goto no_spicetify_check
 echo   [ERROR] Spicetify CLI is unavailable and could not be installed.
-echo   [HINT]  Check your internet connection, then run this tool again.
+echo   [HINT]  Check your internet connection and PowerShell policy, then run this tool again.
+goto finish_fail
+
+:no_spicetify_admin
+echo   [ERROR] Spicetify cannot be installed while Spotify Better is running as administrator.
+echo   [HINT]  Close this window, then double-click SpotifyBetter.cmd normally. Do not use "Run as administrator".
+goto finish_fail
+
+:no_spicetify_check
+echo   [ERROR] Spotify Better could not check whether this window is running as administrator.
+echo   [HINT]  Make sure Windows PowerShell is available, then try again from a normal user session.
 goto finish_fail
 
 :: ---------------------------------------------------------------
@@ -269,3 +292,4 @@ goto finish
 :finish
 if "%NO_PAUSE%"=="0" pause
 endlocal & exit /b %FINAL_RC%
+
