@@ -34,6 +34,7 @@ irm https://raw.githubusercontent.com/achrafguemati/spotify-better/main/bootstra
 ```
 
 It downloads the two files into `%TEMP%\SpotifyBetter`, prints the **SHA-256** of each one, then runs the tool.
+Run this command from a normal, non-administrator PowerShell window. The bootstrap checks this before downloading and shows instructions if the window is elevated.
 
 > **Security note:** `irm … | iex` executes remote code with your privileges. That is the same pattern malware droppers use, so antivirus may flag it. Only use it if you trust this repository — otherwise use **Method 1**.
 
