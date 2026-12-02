@@ -121,6 +121,9 @@ public static class SpotifyBetterTokenLauncher
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern Boolean CreateProcessWithTokenW(IntPtr token, UInt32 logonFlags, String applicationName, StringBuilder commandLine, UInt32 creationFlags, IntPtr environment, String currentDirectory, ref StartupInfo startupInfo, out ProcessInfo processInfo);
 
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Boolean CreateProcessAsUserW(IntPtr token, String applicationName, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, Boolean inheritHandles, UInt32 creationFlags, IntPtr environment, String currentDirectory, ref StartupInfo startupInfo, out ProcessInfo processInfo);
+
     public static Int32 Run(String applicationName, String arguments, String currentDirectory)
     {
         IntPtr currentToken = IntPtr.Zero;
@@ -148,7 +151,12 @@ public static class SpotifyBetterTokenLauncher
             StringBuilder commandLine = new StringBuilder("\"" + applicationName + "\" " + arguments);
 
             if (!CreateProcessWithTokenW(linkedToken, LogonWithProfile, applicationName, commandLine, 0, IntPtr.Zero, currentDirectory, ref startup, out process))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+            {
+                Int32 firstError = Marshal.GetLastWin32Error();
+                commandLine = new StringBuilder("\"" + applicationName + "\" " + arguments);
+                if (firstError != 1314 || !CreateProcessAsUserW(linkedToken, applicationName, commandLine, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, currentDirectory, ref startup, out process))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
 
             UInt32 waitResult = WaitForSingleObject(process.hProcess, Infinite);
             if (waitResult != WaitObject0)
