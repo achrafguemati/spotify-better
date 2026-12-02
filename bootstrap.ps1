@@ -73,9 +73,10 @@ public static class SpotifyBetterTokenLauncher
 {
     private const UInt32 TokenQuery = 0x0008;
     private const Int32 TokenLinkedToken = 19;
-    private const UInt32 LogonWithProfile = 0x00000001;
     private const UInt32 WaitObject0 = 0x00000000;
     private const UInt32 Infinite = 0xFFFFFFFF;
+    private const Int32 ErrorNoSuchLogonSession = 1312;
+    private const Int32 ErrorPrivilegeNotHeld = 1314;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct LinkedTokenInfo { public IntPtr LinkedToken; }
@@ -150,11 +151,11 @@ public static class SpotifyBetterTokenLauncher
             startup.cb = Marshal.SizeOf(typeof(StartupInfo));
             StringBuilder commandLine = new StringBuilder("\"" + applicationName + "\" " + arguments);
 
-            if (!CreateProcessWithTokenW(linkedToken, LogonWithProfile, applicationName, commandLine, 0, IntPtr.Zero, currentDirectory, ref startup, out process))
+            if (!CreateProcessWithTokenW(linkedToken, 0, applicationName, commandLine, 0, IntPtr.Zero, currentDirectory, ref startup, out process))
             {
                 Int32 firstError = Marshal.GetLastWin32Error();
                 commandLine = new StringBuilder("\"" + applicationName + "\" " + arguments);
-                if (firstError != 1314 || !CreateProcessAsUserW(linkedToken, applicationName, commandLine, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, currentDirectory, ref startup, out process))
+                if ((firstError != ErrorNoSuchLogonSession && firstError != ErrorPrivilegeNotHeld) || !CreateProcessAsUserW(linkedToken, applicationName, commandLine, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, currentDirectory, ref startup, out process))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
             }
 
