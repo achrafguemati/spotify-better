@@ -234,18 +234,12 @@ if exist "%SPICETIFY_BIN%" (
 )
 
 set "SPICETIFY_INSTALL_ERROR=INSTALL"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()); if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 }; exit 0 } catch { exit 2 }"
-if errorlevel 2 (
-    set "SPICETIFY_INSTALL_ERROR=CHECK"
-    exit /b 1
-)
-if errorlevel 1 (
-    set "SPICETIFY_INSTALL_ERROR=ADMIN"
-    exit /b 1
-)
-
 echo   [INFO] Spicetify CLI not found. Installing from the official source...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -useb https://raw.githubusercontent.com/spicetify/cli/main/install.ps1 | iex"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { exit 2 }; $dest=Join-Path $env:LOCALAPPDATA 'spicetify'; if (-not (Test-Path $dest)) { New-Item -ItemType Directory -Path $dest -Force | Out-Null }; $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } elseif ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64' -or [Environment]::Is64BitOperatingSystem) { 'x64' } else { 'x32' }; $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/spicetify/cli/releases/latest' -Headers @{'User-Agent'='SpotifyBetter/1.0'} -TimeoutSec 20; $ver = ($rel.tag_name -replace '^v','').Trim(); if (-not $ver) { throw 'Could not resolve Spicetify release version.' }; $zipUrl = \"https://github.com/spicetify/cli/releases/download/v$ver/spicetify-$ver-windows-$arch.zip\"; $zip = Join-Path $env:TEMP ('spicetify_' + [guid]::NewGuid().ToString('N') + '.zip'); try { Write-Host \"  [INFO] Downloading Spicetify v$ver ($arch)...\"; Invoke-WebRequest -UseBasicParsing -Uri $zipUrl -OutFile $zip -TimeoutSec 60; Expand-Archive -Path $zip -DestinationPath $dest -Force; $userPath=[Environment]::GetEnvironmentVariable('PATH','User'); if ($userPath -notlike \"*$dest*\") { $newPath = if ([string]::IsNullOrWhiteSpace($userPath)) { $dest } else { $userPath.TrimEnd(';') + ';' + $dest }; [Environment]::SetEnvironmentVariable('PATH', $newPath, 'User') } } finally { Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue }"
+if errorlevel 2 (
+    set "SPICETIFY_INSTALL_ERROR=SYSTEM"
+    exit /b 1
+)
 if exist "%SPICETIFY_BIN%" (
     set "PATH=%SPICETIFY_DIR%;%PATH%"
     exit /b 0
@@ -262,20 +256,14 @@ echo           or reinstall Spicetify so that %%APPDATA%%\spicetify\SpotUpdate.p
 goto finish_fail
 
 :no_spicetify
-if /I "%SPICETIFY_INSTALL_ERROR%"=="ADMIN" goto no_spicetify_admin
-if /I "%SPICETIFY_INSTALL_ERROR%"=="CHECK" goto no_spicetify_check
+if /I "%SPICETIFY_INSTALL_ERROR%"=="SYSTEM" goto no_spicetify_system
 echo   [ERROR] Spicetify CLI is unavailable and could not be installed.
 echo   [HINT]  Check your internet connection and PowerShell policy, then run this tool again.
 goto finish_fail
 
-:no_spicetify_admin
-echo   [ERROR] Spicetify cannot be installed while Spotify Better is running as administrator.
-echo   [HINT]  Close this window, then double-click SpotifyBetter.cmd normally. Do not use "Run as administrator".
-goto finish_fail
-
-:no_spicetify_check
-echo   [ERROR] Spotify Better could not check whether this window is running as administrator.
-echo   [HINT]  Make sure Windows PowerShell is available, then try again from a normal user session.
+:no_spicetify_system
+echo   [ERROR] Spicetify cannot be installed from the NT AUTHORITY\SYSTEM account.
+echo   [HINT]  Run SpotifyBetter.cmd from your signed-in Windows user account.
 goto finish_fail
 
 :: ---------------------------------------------------------------
@@ -292,4 +280,3 @@ goto finish
 :finish
 if "%NO_PAUSE%"=="0" pause
 endlocal & exit /b %FINAL_RC%
-

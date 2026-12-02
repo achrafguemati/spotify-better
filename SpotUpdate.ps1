@@ -781,14 +781,15 @@ function Get-PatchState {
     $xpuiMkt = Join-Path $script:SpotifyDir 'Apps\xpui\extensions\marketplace\extension.js'
     $xpuiSpa = Join-Path $script:SpotifyDir 'Apps\xpui.spa'
 
-    $xpuiPatched = (Test-Path $xpuiHtml) -and ((Read-Utf8Text -Path $xpuiHtml) -match 'spicetifyWrapper\.js') -and (Test-Path $xpuiRestore) -and (Test-Path $xpuiMkt)
+    $hasRestoreExt = Test-Path $script:RestoreExtension
+    $xpuiPatched = (Test-Path $xpuiHtml) -and ((Read-Utf8Text -Path $xpuiHtml) -match 'spicetifyWrapper\.js') -and ((-not $hasRestoreExt) -or (Test-Path $xpuiRestore)) -and (Test-Path $xpuiMkt)
     $backupExists = Test-Path $script:BackupDir
 
     $extsRaw = Get-IniValue -IniContent $configText -Section 'AdditionalOptions' -Key 'extensions'
     $appsRaw = Get-IniValue -IniContent $configText -Section 'AdditionalOptions' -Key 'custom_apps'
     $extList = @($extsRaw -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $appList = @($appsRaw -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $configNeedsFix = (-not ($extList -contains 'marketplace-restore.js')) -or (-not ($appList -contains 'marketplace'))
+    $configNeedsFix = ($hasRestoreExt -and (-not ($extList -contains 'marketplace-restore.js'))) -or (-not ($appList -contains 'marketplace'))
 
     $mktInstalledVer = Get-InstalledMarketplaceVersion
     $mktMissing = -not (Test-Path (Join-Path $script:MarketplaceDir 'extension.js'))
