@@ -23,7 +23,7 @@ Both do exactly the same thing. Pick whichever you prefer.
 2. Keep both in the **same folder** — the `.cmd` looks for the `.ps1` next to it.
 3. Double-click **`SpotifyBetter.cmd`**.
 
-No administrator rights are needed. Spicetify installs and patches inside your user profile.
+No administrator rights are needed. Spicetify installs and patches inside your user profile. If the installer says it is running as administrator, close the window and double-click `SpotifyBetter.cmd` normally; do not choose **Run as administrator** or start it from an elevated terminal.
 
 The window stays open at the end and reports the result, so nothing disappears before you can read it.
 
@@ -242,3 +242,4 @@ This project is not affiliated with Spotify AB or the Spicetify team. Modifying 
 ## License
 
 [MIT](LICENSE)
+
