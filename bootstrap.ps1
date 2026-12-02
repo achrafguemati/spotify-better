@@ -15,6 +15,22 @@ Write-Host '  Spotify Better - bootstrap' -ForegroundColor Cyan
 Write-Host '  --------------------------' -ForegroundColor DarkGray
 Write-Host ''
 
+try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    $isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch {
+    Write-Host '  [ERROR] Spotify Better could not check whether this PowerShell window is elevated.' -ForegroundColor Red
+    Write-Host '  [HINT]  Open a normal Windows PowerShell window and run the command again.' -ForegroundColor Yellow
+    return
+}
+
+if ($isElevated) {
+    Write-Host '  [ERROR] Spotify Better must not be installed from an administrator PowerShell window.' -ForegroundColor Red
+    Write-Host '  [HINT]  Close this window, open PowerShell normally, and run the irm command again.' -ForegroundColor Yellow
+    return
+}
+
 if (-not (Test-Path $target)) {
     New-Item -ItemType Directory -Path $target -Force | Out-Null
 }
@@ -50,11 +66,16 @@ Write-Host "  Files are in: $target" -ForegroundColor Gray
 Write-Host '  Starting...' -ForegroundColor Gray
 Write-Host ''
 
-$proc = Start-Process -FilePath 'cmd.exe' `
-    -ArgumentList '/c', "`"$launcher`"" `
-    -WorkingDirectory $target `
-    -PassThru -Wait
+$previousLocation = Get-Location
+try {
+    Set-Location -LiteralPath $target
+    & $env:ComSpec /d /c "`"$launcher`""
+    $processExitCode = $LASTEXITCODE
+} finally {
+    Set-Location -LiteralPath $previousLocation
+}
 
 Write-Host ''
-Write-Host "  Finished with exit code $($proc.ExitCode)." -ForegroundColor $(if ($proc.ExitCode -eq 0) { 'Green' } else { 'Red' })
+Write-Host "  Finished with exit code $processExitCode." -ForegroundColor $(if ($processExitCode -eq 0) { 'Green' } else { 'Red' })
 Write-Host ''
+
