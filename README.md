@@ -139,6 +139,22 @@ copy extensions\open-in-youtube.js "%APPDATA%\spicetify\Extensions\"
 
 Then add `open-in-youtube.js` to the `extensions` value in `%APPDATA%\spicetify\config-xpui.ini` (pipe-separated), and run `spicetify apply` with Spotify closed.
 
+### Download Song
+
+[`extensions/download-song.js`](extensions/download-song.js) (also published separately at [achrafguemati/download-song](https://github.com/achrafguemati/download-song)) lets you download any Spotify track as a tagged MP3 straight into Spotify **Local Files** via a row download button, a right-click menu (**Download Song**, **Download Song (re-download)**, **Download quality**, **Open Downloads Folder**), and a Player Bar button (including unavailable tracks playing through **Play Unavailable**).
+
+Install from **Spicetify Marketplace** (recommended so enabling/uninstalling it in Marketplace works cleanly):
+
+1. Open Marketplace → **Extensions** → search **Download Song**.
+2. Click **Install**.
+3. Run `install.bat` once from [achrafguemati/download-song](https://github.com/achrafguemati/download-song) to set up and autostart the background local converter helper (`song-server.py`, `ffmpeg`, `yt-dlp`).
+
+Or install both extension and helper manually:
+
+```
+install.bat --manual
+```
+
 ---
 
 ## Verification
