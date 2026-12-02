@@ -141,7 +141,7 @@ Then add `open-in-youtube.js` to the `extensions` value in `%APPDATA%\spicetify\
 
 ### Download Song
 
-[`extensions/download-song.js`](extensions/download-song.js) (also published separately at [achrafguemati/download-song](https://github.com/achrafguemati/download-song)) lets you download any Spotify track as a tagged MP3 straight into Spotify **Local Files** via a row download button, a right-click menu (**Download Song**, **Download Song (re-download)**, **Download quality**, **Open Downloads Folder**), and a Player Bar button (including unavailable tracks playing through **Play Unavailable**).
+[`extensions/download-song.js`](extensions/download-song.js) (also published separately at [achrafguemati/download-song](https://github.com/achrafguemati/download-song)) lets you download Spotify tracks, playlists, and albums as tagged MP3s straight into Spotify **Local Files** — via a clean single right-click **Download Song** / **Download Playlist** / **Download Album** menu (saving playlists into `Downloads/<Playlist Name>/`), interactive completion popups (**Open Song**, **Open Folder**, **Re-download**), a Player Bar button (including unavailable tracks playing through **Play Unavailable**), and **Download Settings** inside your Spotify profile menu.
 
 Install from **Spicetify Marketplace** (recommended so enabling/uninstalling it in Marketplace works cleanly):
 
