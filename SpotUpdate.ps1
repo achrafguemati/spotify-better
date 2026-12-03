@@ -103,6 +103,34 @@ function Resolve-SpicetifyExe {
     throw "spicetify.exe was not found in PATH or '$fallback'."
 }
 
+function Format-SpicetifyOutput {
+    param([object[]]$Output)
+
+    $text = (@($Output) | ForEach-Object { $_.ToString() }) -join "`n"
+    # Spicetify emits ANSI colour codes even when output is redirected.
+    $ansiPattern = [regex]::Escape([string][char]27) + '\[[0-9;?]*[a-zA-Z]'
+    $text = $text -replace $ansiPattern, ''
+    # The progress renderer redraws a single line with CR; treat each redraw as a line.
+    $text = $text -replace "`r", "`n"
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $clean = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($raw in ($text -split "`n")) {
+        $line = $raw.Trim()
+        if (-not $line) { continue }
+        if ($line -eq 'System.Management.Automation.RemoteException') { continue }
+        if (-not ($line -match '[A-Za-z0-9]')) { continue }
+        # Progress frames: "Patching files [123/301] ... 41% | 1s |"
+        if ($line -match '\[\d+/\d+\]') { continue }
+        if ($line -match '\d+% \|') { continue }
+        # Spinner corner frames such as "\ Extracting backup", "/ Copying raw assets".
+        if ($line -match '^[\\|/]\s+\S') { continue }
+        if (-not $seen.Add($line)) { continue }
+        $clean.Add($line)
+    }
+    return $clean
+}
+
 function Invoke-Spicetify {
     param(
         [Parameter(Mandatory)]
@@ -123,10 +151,12 @@ function Invoke-Spicetify {
         $ErrorActionPreference = $prevEap
     }
     if ($output) {
-        $lines = ($output | ForEach-Object { $_.ToString() }) -join "`n"
-        $cleanLines = ($lines -split "`r?`n" | ForEach-Object { ($_ -split "`r")[-1].Trim() } | Where-Object { $_ -and $_ -notmatch '^[/\\|\-]\s+' })
-        if ($cleanLines) {
-            Write-Log ("spicetify output: " + ($cleanLines -join ' | '))
+        $cleanLines = @(Format-SpicetifyOutput -Output $output)
+        foreach ($line in $cleanLines) {
+            Write-Log ("spicetify: " + $line)
+        }
+        if ($cleanLines.Count -eq 0) {
+            Write-Log "spicetify produced no notable output."
         }
     }
     if ($exitCode -ne 0) {
@@ -303,17 +333,19 @@ function Read-MarketplaceFromSpotify {
     }
 
     Stop-SpotifyGracefully
-    Write-Log "Starting Spotify temporarily with local CDP (127.0.0.1:9222) to read Marketplace state..."
-    Start-Process -FilePath $script:SpotifyExe -ArgumentList '--remote-debugging-port=9222'
+    Write-Log "Starting Spotify temporarily to read Marketplace state (up to 15s)..."
+    $spotifyProc = Start-Process -FilePath $script:SpotifyExe -ArgumentList '--remote-debugging-port=9222' -PassThru
 
     $debugReady = $false
-    for ($i = 0; $i -lt 30; $i++) {
-        Start-Sleep -Seconds 1
+    $debugDeadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $debugDeadline) {
         try {
-            $null = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json/version' -UseBasicParsing -TimeoutSec 2
+            $null = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json/version' -UseBasicParsing -TimeoutSec 1
             $debugReady = $true
             break
         } catch {}
+        if ($spotifyProc -and $spotifyProc.HasExited) { break }
+        Start-Sleep -Milliseconds 250
     }
 
     if (-not $debugReady) {
@@ -327,11 +359,11 @@ function Read-MarketplaceFromSpotify {
         $target = $null
         for ($i = 0; $i -lt 20; $i++) {
             try {
-                $targets = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json' -UseBasicParsing -TimeoutSec 3
+                $targets = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json' -UseBasicParsing -TimeoutSec 2
                 $target = $targets | Where-Object { $_.type -eq 'page' -and $_.url -match 'xpui|spotify' } | Select-Object -First 1
                 if ($target) { break }
             } catch {}
-            Start-Sleep -Milliseconds 500
+            Start-Sleep -Milliseconds 250
         }
         if (-not $target) {
             Write-Log "No Spotify xpui target found on CDP." 'WARN'
@@ -369,7 +401,7 @@ async function connectXpui() {
             await call('Runtime.enable');
             return { ws, call };
         }
-        await sleep(500);
+        await sleep(250);
     }
     throw new Error('xpui target unavailable');
 }
@@ -377,7 +409,7 @@ async function connectXpui() {
 async function main() {
     let conn = await connectXpui();
     try {
-        for (let i = 0; i < 30; i++) {
+        for (let i = 0; i < 20; i++) {
             try {
                 const readyRes = await conn.call('Runtime.evaluate', {
                     expression: '!!(window.Spicetify && window.indexedDB)',
@@ -386,13 +418,13 @@ async function main() {
                 if (readyRes?.result?.value === true) break;
             } catch {
                 try { conn.ws.close(); } catch {}
-                await sleep(800);
+                await sleep(600);
                 conn = await connectXpui();
             }
-            await sleep(500);
+            await sleep(400);
         }
 
-        await sleep(1500);
+        await sleep(600);
 
         const expr = `(async () => {
             const merged = new Map();
@@ -472,7 +504,7 @@ main().catch((err) => {
     console.error(err?.message || err);
     process.exit(1);
 });
-setTimeout(() => process.exit(1), 30000).unref();
+setTimeout(() => process.exit(1), 20000).unref();
 '@
         Write-Utf8Text -Path $cdpTempScript -Content $nodeScript
         $output = (& node $cdpTempScript 2>$null | Out-String).Trim()
@@ -935,7 +967,13 @@ try {
     $backupExtCount = Get-BackupExtCount $backupMap
     $runningSpotify = @(Get-Process -Name Spotify -ErrorAction SilentlyContinue).Count -gt 0
 
-    if ($SyncMarketplace -or (-not $backupMap -and -not $runningSpotify -and -not $RepairOnly)) {
+    # The live CDP read only exists to preserve the list of enabled Marketplace
+    # items before Spicetify clears/rebuilds its backup. If Marketplace was never
+    # installed there is nothing to capture, so skip the Spotify launch entirely.
+    $marketplaceInstalled = -not $state.marketplaceMissing
+    $shouldReadLiveMarketplace = $SyncMarketplace -or ($marketplaceInstalled -and -not $backupMap -and -not $runningSpotify -and -not $RepairOnly)
+
+    if ($shouldReadLiveMarketplace) {
         if ($runningSpotify -and -not $AllowRestart) {
             Write-Log "Spotify is running; skipping live CDP Marketplace sync without -AllowRestart." 'WARN'
         } else {
