@@ -29,6 +29,16 @@ $script:MarketplaceBackup = Join-Path $script:SpicetifyDataDir 'marketplace-back
 $script:RestoreExtension = Join-Path $script:ExtensionsDir 'marketplace-restore.js'
 $script:LogFile = Join-Path $script:SpicetifyDataDir 'spotupdate.log'
 
+# Detect whether this PowerShell process is elevated. On the built-in
+# Administrator account every process is elevated, so Spicetify's own guard
+# ("should NOT be run with administrator") would otherwise block us. In that
+# case we pass --bypass-admin automatically.
+$script:IsElevated = $false
+try {
+    $null = & net session 2>$null
+    if ($LASTEXITCODE -eq 0) { $script:IsElevated = $true }
+} catch {}
+
 function Write-Log {
     param(
         [string]$Message,
@@ -98,11 +108,16 @@ function Invoke-Spicetify {
         [Parameter(Mandatory)]
         [string[]]$Arguments
     )
-    Write-Log ("Running: spicetify " + ($Arguments -join ' '))
+    $argsToUse = @($Arguments)
+    if ($script:IsElevated -and ($argsToUse -notcontains '--bypass-admin')) {
+        $argsToUse += '--bypass-admin'
+        Write-Log "Elevated session detected; adding --bypass-admin to the Spicetify call." 'WARN'
+    }
+    Write-Log ("Running: spicetify " + ($argsToUse -join ' '))
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $output = & $script:SpicetifyExe @Arguments 2>&1
+        $output = & $script:SpicetifyExe @argsToUse 2>&1
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
@@ -115,7 +130,7 @@ function Invoke-Spicetify {
         }
     }
     if ($exitCode -ne 0) {
-        throw "spicetify $($Arguments -join ' ') failed with exit code $exitCode."
+        throw "spicetify $($argsToUse -join ' ') failed with exit code $exitCode."
     }
 }
 
@@ -816,7 +831,9 @@ try {
     }
 
     $script:SpicetifyExe = Resolve-SpicetifyExe
-    $currentCliText = (& $script:SpicetifyExe -v 2>&1 | Out-String).Trim()
+    $versionArgs = @('-v')
+    if ($script:IsElevated) { $versionArgs += '--bypass-admin' }
+    $currentCliText = (& $script:SpicetifyExe @versionArgs 2>&1 | Out-String).Trim()
     $currentCliVer = ConvertTo-ParsedVersion $currentCliText
 
     $latestCliVer = $currentCliVer
