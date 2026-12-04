@@ -218,6 +218,77 @@ function Get-InstalledMarketplaceVersion {
     return $null
 }
 
+function Get-MarketplaceInventory {
+    param([string]$Path = $script:MarketplaceBackup)
+
+    $inventory = [ordered]@{
+        present        = $false
+        itemCount      = 0
+        extensionCount = 0
+        themeCount     = 0
+        snippetCount   = 0
+        appCount       = 0
+        listCount      = 0
+        names          = @()
+    }
+    if (-not (Test-Path $Path)) { return [pscustomobject]$inventory }
+
+    try {
+        $raw = Read-Utf8Text -Path $Path
+        $obj = $raw | ConvertFrom-Json
+        $inventory.present = $true
+
+        $names = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($prop in $obj.PSObject.Properties) {
+            if ($prop.Name -notmatch '^marketplace:installed:') { continue }
+
+            $type = 'extension'
+            $name = $prop.Name.Substring('marketplace:installed:'.Length)
+            try {
+                $meta = [string]$prop.Value | ConvertFrom-Json
+                if ($meta.type) { $type = ([string]$meta.type).ToLowerInvariant() }
+                if ($meta.manifest -and $meta.manifest.name) { $name = [string]$meta.manifest.name }
+                elseif ($meta.title) { $name = [string]$meta.title }
+            } catch {}
+
+            $inventory.itemCount++
+            switch ($type) {
+                'theme'   { $inventory.themeCount++ }
+                'snippet' { $inventory.snippetCount++ }
+                'app'     { $inventory.appCount++ }
+                default   { $inventory.extensionCount++ }
+            }
+            $names.Add($name)
+        }
+
+        $listProp = $obj.PSObject.Properties['marketplace:installed-extensions']
+        if ($listProp) {
+            try {
+                $list = [string]$listProp.Value | ConvertFrom-Json
+                $inventory.listCount = @($list).Count
+            } catch {}
+        }
+
+        $inventory.names = @($names | Sort-Object)
+    } catch {
+        Write-Log "Could not read the Marketplace item backup: $($_.Exception.Message)" 'WARN'
+    }
+    return [pscustomobject]$inventory
+}
+
+function Format-MarketplaceInventory {
+    param($Inventory)
+    if (-not $Inventory -or -not $Inventory.present) { return 'no item backup yet' }
+
+    $parts = @()
+    if ($Inventory.extensionCount -gt 0) { $parts += "$($Inventory.extensionCount) extensions" }
+    if ($Inventory.themeCount -gt 0)     { $parts += "$($Inventory.themeCount) themes" }
+    if ($Inventory.snippetCount -gt 0)   { $parts += "$($Inventory.snippetCount) snippets" }
+    if ($Inventory.appCount -gt 0)       { $parts += "$($Inventory.appCount) apps" }
+    $summary = if ($parts.Count -gt 0) { $parts -join ', ' } else { 'none' }
+    return "$($Inventory.itemCount) items backed up ($summary)"
+}
+
 function Get-LatestGitHubRelease {
     param([Parameter(Mandatory)][string]$Repo)
     $uri = "https://api.github.com/repos/$Repo/releases/latest"
@@ -826,10 +897,16 @@ function Get-PatchState {
     $xpuiHtml = Join-Path $script:SpotifyDir 'Apps\xpui\index.html'
     $xpuiRestore = Join-Path $script:SpotifyDir 'Apps\xpui\extensions\marketplace-restore.js'
     $xpuiMkt = Join-Path $script:SpotifyDir 'Apps\xpui\extensions\marketplace\extension.js'
+    $xpuiMktRoute = Join-Path $script:SpotifyDir 'Apps\xpui\spicetify-routes-marketplace.js'
     $xpuiSpa = Join-Path $script:SpotifyDir 'Apps\xpui.spa'
 
+    $xpuiHtmlText = if (Test-Path $xpuiHtml) { Read-Utf8Text -Path $xpuiHtml } else { '' }
     $hasRestoreExt = Test-Path $script:RestoreExtension
-    $xpuiPatched = (Test-Path $xpuiHtml) -and ((Read-Utf8Text -Path $xpuiHtml) -match 'spicetifyWrapper\.js') -and ((-not $hasRestoreExt) -or (Test-Path $xpuiRestore)) -and (Test-Path $xpuiMkt)
+
+    # Core patch: the Spicetify wrapper is injected into the xpui entry point.
+    $corePatched = (-not [string]::IsNullOrWhiteSpace($xpuiHtmlText)) -and ($xpuiHtmlText -match 'spicetifyWrapper\.js')
+    $restoreInjected = (-not $hasRestoreExt) -or (($xpuiHtmlText -match 'extensions/marketplace-restore\.js') -and (Test-Path $xpuiRestore))
+    $xpuiPatched = $corePatched -and $restoreInjected
     $backupExists = Test-Path $script:BackupDir
 
     $extsRaw = Get-IniValue -IniContent $configText -Section 'AdditionalOptions' -Key 'extensions'
@@ -838,8 +915,43 @@ function Get-PatchState {
     $appList = @($appsRaw -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $configNeedsFix = ($hasRestoreExt -and (-not ($extList -contains 'marketplace-restore.js'))) -or (-not ($appList -contains 'marketplace'))
 
+    # Marketplace counts as installed only when its files, the config entry and
+    # the injected <script> tag all agree. A leftover extension.js on its own is
+    # not proof that Spotify is actually loading Marketplace.
     $mktInstalledVer = Get-InstalledMarketplaceVersion
-    $mktMissing = -not (Test-Path (Join-Path $script:MarketplaceDir 'extension.js'))
+    $mktAppFiles = (Test-Path (Join-Path $script:MarketplaceDir 'index.js')) -and
+                   (Test-Path (Join-Path $script:MarketplaceDir 'extension.js')) -and
+                   (Test-Path (Join-Path $script:MarketplaceDir 'manifest.json'))
+    $mktMissing = -not $mktAppFiles
+    $mktRegistered = $appList -contains 'marketplace'
+    $mktInjected = (Test-Path $xpuiMkt) -and ($xpuiHtmlText -match 'extensions/marketplace/extension\.js')
+    $mktRoutePresent = Test-Path $xpuiMktRoute
+    $mktActive = $mktAppFiles -and $mktRegistered -and $mktInjected -and $mktRoutePresent
+    $mktNeedsFix = $mktAppFiles -and (-not $mktActive)
+
+    # A running Spotify instance can only be using the patch if it started after
+    # the patch files were written. Otherwise the client is stale and needs a
+    # restart, even when everything on disk looks healthy.
+    $spotifyProcs = @(Get-Process -Name Spotify -ErrorAction SilentlyContinue)
+    $spotifyRunning = $spotifyProcs.Count -gt 0
+    $spotifyStartedAt = $null
+    $spotifyNeedsRestart = $false
+    if ($spotifyRunning) {
+        try {
+            $mainProc = $spotifyProcs | Sort-Object StartTime | Select-Object -First 1
+            if ($mainProc) { $spotifyStartedAt = $mainProc.StartTime }
+            $patchTimes = @()
+            foreach ($p in @($xpuiHtml, $xpuiRestore, $xpuiMkt, $xpuiMktRoute)) {
+                if (Test-Path $p) { $patchTimes += (Get-Item -LiteralPath $p).LastWriteTime }
+            }
+            if ($spotifyStartedAt -and $patchTimes.Count -gt 0) {
+                $newestPatch = ($patchTimes | Sort-Object -Descending | Select-Object -First 1)
+                $spotifyNeedsRestart = $newestPatch -gt $spotifyStartedAt
+            }
+        } catch {
+            Write-Log "Could not compare the Spotify session with the patch files: $($_.Exception.Message)" 'WARN'
+        }
+    }
 
     return [ordered]@{
         spotifyVersion = $currSpotifyVer
@@ -851,6 +963,14 @@ function Get-PatchState {
         configNeedsFix = $configNeedsFix
         marketplaceInstalledVersion = if ($mktInstalledVer) { $mktInstalledVer.ToString() } else { $null }
         marketplaceMissing = $mktMissing
+        marketplaceRegistered = $mktRegistered
+        marketplaceInjected = $mktInjected
+        marketplaceRoutePresent = $mktRoutePresent
+        marketplaceActive = $mktActive
+        marketplaceNeedsFix = $mktNeedsFix
+        spotifyRunning = $spotifyRunning
+        spotifyStartedAt = if ($spotifyStartedAt) { $spotifyStartedAt.ToString('o') } else { $null }
+        spotifyNeedsRestart = $spotifyNeedsRestart
     }
 }
 
@@ -890,10 +1010,13 @@ try {
     }
 
     $state = Get-PatchState
+    $mktInventory = Get-MarketplaceInventory
     $mktCurrentVer = if ($state.marketplaceInstalledVersion) { ConvertTo-ParsedVersion $state.marketplaceInstalledVersion } else { $null }
 
     $cliNeedsUpgrade = ($null -ne $currentCliVer) -and ($null -ne $latestCliVer) -and ($latestCliVer -gt $currentCliVer)
-    $mktNeedsUpdate = $state.marketplaceMissing -or (($null -ne $latestMktVer) -and (($null -eq $mktCurrentVer) -or ($latestMktVer -gt $mktCurrentVer)))
+    $mktNeedsDownload = $state.marketplaceMissing -or (($null -ne $latestMktVer) -and (($null -eq $mktCurrentVer) -or ($latestMktVer -gt $mktCurrentVer)))
+    $mktNeedsRepair = [bool]$state.marketplaceNeedsFix
+    $mktNeedsUpdate = $mktNeedsDownload -or $mktNeedsRepair
 
     if ($CheckOnly -or $Report) {
         $needsWork = ($cliNeedsUpgrade -or $mktNeedsUpdate -or $state.spotifyChanged -or (-not $state.xpuiPatched) -or (-not $state.backupExists) -or $state.configNeedsFix)
@@ -906,6 +1029,11 @@ try {
                 Write-Host ("  {0}  {1,-24} {2}" -f $(if ($Pass) { '[ OK ]' } else { '[FAIL]' }), $Label, $Detail) -ForegroundColor $(if ($Pass) { 'Green' } else { 'Red' })
             }
 
+            function Write-InfoLine {
+                param([string]$Label, [string]$Detail)
+                Write-Host ("  {0}  {1,-24} {2}" -f '[INFO]', $Label, $Detail) -ForegroundColor DarkGray
+            }
+
             Write-Host ''
             Write-Host '  Spicetify health report' -ForegroundColor Cyan
             Write-Host '  ----------------------' -ForegroundColor DarkGray
@@ -914,7 +1042,9 @@ try {
             Write-CheckLine ($null -ne $currentCliVer) 'Spicetify CLI' (& $show $currentCliVer 'not found')
             Write-CheckLine (-not $cliNeedsUpgrade) 'CLI up to date' (& $show $latestCliVer 'unknown')
             Write-CheckLine (-not $state.marketplaceMissing) 'Marketplace app' (& $show $state.marketplaceInstalledVersion 'missing')
-            Write-CheckLine (-not $mktNeedsUpdate) 'Marketplace up to date' (& $show $latestMktVer 'unknown')
+            Write-CheckLine (-not $mktNeedsDownload) 'Marketplace up to date' (& $show $latestMktVer 'unknown')
+            Write-CheckLine $state.marketplaceActive 'Marketplace active' $(if ($state.marketplaceActive) { 'app + extension + route loaded' } else { 'not wired into Spotify' })
+            Write-InfoLine 'Marketplace items' (Format-MarketplaceInventory $mktInventory)
             Write-Host ''
             Write-CheckLine (-not [string]::IsNullOrWhiteSpace([string]$state.spotifyVersion)) 'Spotify installed' (& $show $state.spotifyVersion 'not found')
             Write-CheckLine (-not $state.spotifyChanged) 'Backup matches Spotify' (& $show $state.backupVersion 'no backup')
@@ -922,10 +1052,17 @@ try {
             Write-Host ''
             Write-CheckLine $state.xpuiPatched 'Patch active' $(if ($state.xpuiPatched) { 'xpui injected' } else { 'Spotify is not patched' })
             Write-CheckLine (-not $state.configNeedsFix) 'Config correct' $(if ($state.configNeedsFix) { 'extensions/custom_apps need a fix' } else { 'marketplace + restore registered' })
+            if ($state.spotifyRunning) {
+                Write-CheckLine (-not $state.spotifyNeedsRestart) 'Spotify session' $(if ($state.spotifyNeedsRestart) { 'restart to load the current patch' } else { 'running the patched build' })
+            } else {
+                Write-InfoLine 'Spotify session' 'not running (patch applies on next launch)'
+            }
             Write-Host ''
             Write-Host '  ----------------------' -ForegroundColor DarkGray
             if ($needsWork) {
                 Write-Host '  NEEDS REPAIR - run this tool again to fix the items above.' -ForegroundColor Yellow
+            } elseif ($state.spotifyNeedsRestart) {
+                Write-Host '  RESTART REQUIRED - close Spotify and run this tool again.' -ForegroundColor Yellow
             } else {
                 Write-Host '  HEALTHY - Spicetify is patched and up to date.' -ForegroundColor Green
             }
@@ -940,12 +1077,22 @@ try {
             marketplaceCurrent  = $state.marketplaceInstalledVersion
             marketplaceLatest   = if ($latestMktVer) { $latestMktVer.ToString() } else { $null }
             mktNeedsUpdate      = $mktNeedsUpdate
+            marketplaceActive   = $state.marketplaceActive
+            marketplaceItems    = $mktInventory.itemCount
+            marketplaceItemCounts = [ordered]@{
+                extensions = $mktInventory.extensionCount
+                themes     = $mktInventory.themeCount
+                snippets   = $mktInventory.snippetCount
+                apps       = $mktInventory.appCount
+            }
             spotifyVersion      = $state.spotifyVersion
             backupVersion       = $state.backupVersion
             spotifyChanged      = $state.spotifyChanged
             xpuiPatched         = $state.xpuiPatched
             backupExists        = $state.backupExists
             configNeedsFix      = $state.configNeedsFix
+            spotifyRunning      = $state.spotifyRunning
+            spotifyNeedsRestart = $state.spotifyNeedsRestart
             needsRepairOrUpdate = $needsWork
         }
         Write-Output ($summary | ConvertTo-Json -Depth 5)
@@ -967,11 +1114,12 @@ try {
     $backupExtCount = Get-BackupExtCount $backupMap
     $runningSpotify = @(Get-Process -Name Spotify -ErrorAction SilentlyContinue).Count -gt 0
 
-    # The live CDP read only exists to preserve the list of enabled Marketplace
-    # items before Spicetify clears/rebuilds its backup. If Marketplace was never
-    # installed there is nothing to capture, so skip the Spotify launch entirely.
+    # Read the live Marketplace list whenever Spotify is closed (or on an
+    # explicit sync). This is what proves the currently installed client still
+    # has the user's Marketplace items, instead of trusting a stale backup.
     $marketplaceInstalled = -not $state.marketplaceMissing
-    $shouldReadLiveMarketplace = $SyncMarketplace -or ($marketplaceInstalled -and -not $backupMap -and -not $runningSpotify -and -not $RepairOnly)
+    $shouldReadLiveMarketplace = $marketplaceInstalled -and (-not $RepairOnly) -and ($SyncMarketplace -or (-not $runningSpotify))
+    $liveVerified = $false
 
     if ($shouldReadLiveMarketplace) {
         if ($runningSpotify -and -not $AllowRestart) {
@@ -979,6 +1127,7 @@ try {
         } else {
             $liveData = Read-MarketplaceFromSpotify
             if ($liveData) {
+                $liveVerified = $true
                 $liveSorted = ConvertTo-SortedHashtable $liveData
                 $liveCount = Get-BackupExtCount $liveSorted
                 $hasLiveLedger = $liveSorted.Contains('marketplace:installed-extensions') -or $liveSorted.Contains('marketplace:installed-themes') -or $liveSorted.Contains('marketplace:installed-snippets')
@@ -986,12 +1135,18 @@ try {
                     $jsonOut = ($liveSorted | ConvertTo-Json -Depth 10) + "`n"
                     Write-Utf8Text -Path $script:MarketplaceBackup -Content $jsonOut
                     $backupMap = $liveSorted
-                    Write-Log "Updated marketplace-backup.json ($liveCount extensions)." 'SUCCESS'
+                    Write-Log "Verified the live Spotify client: $liveCount Marketplace extensions are installed." 'SUCCESS'
                 } else {
                     Write-Log "Live Spotify has fewer extensions ($liveCount vs $backupExtCount); keeping existing backup." 'WARN'
                 }
             }
         }
+    } elseif ($marketplaceInstalled -and $runningSpotify -and -not $RepairOnly) {
+        Write-Log "Spotify is running, so the live Marketplace list was not re-read; verifying the saved backup instead ($($mktInventory.itemCount) items). Run 'SpotifyBetter.cmd sync' to restart Spotify and re-read the live list." 'WARN'
+    }
+
+    if ($liveVerified) {
+        $mktInventory = Get-MarketplaceInventory
     }
 
     $restoreChanged = $false
@@ -1002,10 +1157,19 @@ try {
     }
 
     $needsBackupApply = $state.spotifyChanged -or (-not $state.backupExists) -or (-not $state.xpuiPatched)
-    $needsApplyOnly = (-not $needsBackupApply) -and ($cliNeedsUpgrade -or $mktNeedsUpdate -or $state.configNeedsFix -or $restoreChanged -or $Force)
+    $needsApplyOnly = (-not $needsBackupApply) -and ($cliNeedsUpgrade -or $mktNeedsDownload -or $mktNeedsRepair -or $state.configNeedsFix -or $restoreChanged -or $Force)
 
     if (-not $needsBackupApply -and -not $needsApplyOnly) {
-        Write-Log "Everything is up-to-date and patched (Spotify $($state.spotifyVersion), CLI $currentCliVer, Marketplace $($state.marketplaceInstalledVersion))." 'SUCCESS'
+        $itemText = if ($mktInventory.present) { "$($mktInventory.itemCount) Marketplace items backed up" } else { 'no Marketplace item backup yet' }
+        Write-Log "Everything is up-to-date and patched (Spotify $($state.spotifyVersion), CLI $currentCliVer, Marketplace $($state.marketplaceInstalledVersion), $itemText)." 'SUCCESS'
+        if ($state.spotifyNeedsRestart) {
+            if ($AllowRestart) {
+                Write-Log "The running Spotify session predates the current patch; closing it so the patched build loads." 'WARN'
+                Stop-SpotifyGracefully
+            } else {
+                Write-Log "Spotify is running an older patch. Close Spotify and start it again to load the current patch." 'WARN'
+            }
+        }
         exit 0
     }
 
@@ -1021,7 +1185,7 @@ try {
         Invoke-Spicetify -Arguments @('upgrade')
     }
 
-    if ($mktNeedsUpdate) {
+    if ($mktNeedsDownload) {
         if (-not $latestMktRelease) {
             $latestMktRelease = Get-LatestGitHubRelease -Repo 'spicetify/marketplace'
             $latestMktVer = ConvertTo-ParsedVersion $latestMktRelease.tag_name
@@ -1073,8 +1237,18 @@ try {
     if (-not $postState.xpuiPatched) {
         throw "Verification failed: xpui\index.html or marketplace-restore.js is not active after apply."
     }
+    if ($postState.marketplaceMissing) {
+        if (-not $RepairOnly) {
+            throw "Verification failed: Marketplace files are still missing after apply."
+        }
+        Write-Log "Marketplace is not installed and repair-only mode skipped the download." 'WARN'
+    } elseif (-not $postState.marketplaceActive) {
+        throw "Verification failed: Marketplace is installed but Spotify is not loading it (config/injection/route mismatch)."
+    }
 
-    Write-Log "Update and verification completed successfully." 'SUCCESS'
+    $postInventory = Get-MarketplaceInventory
+    $postItemText = if ($postInventory.present) { "$($postInventory.itemCount) Marketplace items backed up" } else { 'no Marketplace item backup yet' }
+    Write-Log "Update and verification completed successfully (Marketplace $($postState.marketplaceInstalledVersion), $postItemText)." 'SUCCESS'
     exit 0
 } catch {
     Write-Log $_.Exception.Message 'ERROR'

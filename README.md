@@ -49,8 +49,9 @@ It downloads the two files into `%TEMP%\SpotifyBetter`, prints the **SHA-256** o
 | 4 | Closes Spotify gracefully (never force-kills a mid-save session first) |
 | 5 | Downloads `marketplace.zip` **from `spicetify/marketplace` releases only** and stages it |
 | 6 | Clears the stale backup, re-patches Spotify, re-registers your extensions and Marketplace app |
-| 7 | Verifies the patch is really active — refuses to report success otherwise |
-| 8 | Restarts Spotify patched |
+| 7 | Verifies the patch and Marketplace are really active — refuses to report success otherwise |
+| 8 | Re-reads the live Marketplace item list whenever Spotify is closed, so your installed extensions stay backed up |
+| 9 | Restarts Spotify patched |
 
 Everything is idempotent: running it twice in a row is safe and does nothing extra the second time.
 
@@ -169,19 +170,39 @@ install.bat --manual
   [ OK ]  CLI up to date           2.46.7
   [ OK ]  Marketplace app          1.0.12
   [ OK ]  Marketplace up to date   1.0.12
+  [ OK ]  Marketplace active       app + extension + route loaded
+  [INFO]  Marketplace items        13 items backed up (13 extensions)
 
-  [ OK ]  Spotify installed        1.3.11.2657
-  [ OK ]  Backup matches Spotify   1.3.11.2657.gab535a3f4acc
+  [ OK ]  Spotify installed        1.3.12.2781
+  [ OK ]  Backup matches Spotify   1.3.12.2781.g1dd5c2566d12
   [ OK ]  Spicetify backup folder  present
 
   [ OK ]  Patch active             xpui injected
   [ OK ]  Config correct           marketplace + restore registered
+  [ OK ]  Spotify session          running the patched build
 
   ----------------------
   HEALTHY - Spicetify is patched and up to date.
 ```
 
-If Spotify updated, the backup version check flips to `[FAIL]` and the verdict becomes `NEEDS REPAIR`. The updater will not report success unless `xpui\index.html` really contains the injected wrapper afterwards.
+`Marketplace active` is not just a file check: it confirms the app folder, the
+`custom_apps` entry, the injected `extensions/marketplace/extension.js` script
+tag, and the generated Marketplace route all agree. If any of them is missing,
+the report says `NEEDS REPAIR` and the updater re-applies the patch instead of
+claiming everything is fine.
+
+`Spotify session` compares the running Spotify process start time with the patch
+files on disk. If Spotify was already open before the patch was written, the
+report says `RESTART REQUIRED` instead of pretending the open window is patched;
+running the updater again closes and relaunches Spotify with the current build.
+
+If Spotify is running, the tool cannot read the live client safely, so it says
+so and verifies the saved Marketplace item backup instead. Run
+`SpotifyBetter.cmd sync` for a live read — it briefly restarts Spotify, reads the
+real Marketplace item list, and updates the backup. The updater also does this
+automatically whenever Spotify is closed.
+
+If Spotify updated, the backup version check flips to `[FAIL]` and the verdict becomes `NEEDS REPAIR`. The updater will not report success unless `xpui\index.html` really contains the injected wrapper and Marketplace is actually wired into the client afterwards.
 
 ---
 
@@ -206,7 +227,7 @@ Because nothing is vendored, the tool can never ship an outdated or tampered cop
 - Windows 10 / 11
 - Spotify desktop client installed normally (`%APPDATA%\Spotify`)
 - PowerShell 5.1 (built into Windows)
-- **Node.js** — only needed once, to capture your Marketplace extension list for the restore step. Without it the tool still works, but it warns that the backup was not refreshed.
+- **Node.js** — used to read your live Marketplace item list over Spotify's local DevTools port. Without it the tool still installs and repairs everything, but it warns that the live Marketplace check was skipped and keeps the last saved backup.
 
 ---
 
