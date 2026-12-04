@@ -6,9 +6,12 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.9.1";
+  const VERSION = "1.10.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
+  const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
+  const YT_CANDIDATES_TTL = 6 * 60 * 60 * 1000;
+  const AD_MAX_WAIT_MS = 120 * 1000;
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
   const SEARCH_DEFS = ["searchDesktop", "searchModalResults", "searchTracks"];
 
@@ -106,6 +109,7 @@
   let directAudioCooldownUntil = 0;
   let adShieldMuted = false;
   let adShieldTimer = null;
+  let adPlaying = false;
   let ytHost = null;
   let ytFrame = null;
   let ytReady = false;
@@ -933,12 +937,13 @@
   }
 
   async function findYouTubeCandidates(meta) {
-    if (ytCandidateCache.has(meta.uri)) {
-      return ytCandidateCache.get(meta.uri);
+    const memCached = ytCandidateCache.get(meta.uri);
+    if (memCached?.items?.length && Date.now() - (Number(memCached.fetchedAt) || 0) < YT_CANDIDATES_TTL) {
+      return memCached.items;
     }
     const idbCached = await idbGetValue(`cand:${meta.uri}`).catch(() => null);
-    if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < 7 * 24 * 60 * 60 * 1000) {
-      ytCandidateCache.set(meta.uri, idbCached.items);
+    if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < YT_CANDIDATES_TTL) {
+      ytCandidateCache.set(meta.uri, { items: idbCached.items, fetchedAt: Date.now() });
       return idbCached.items;
     }
 
@@ -982,7 +987,7 @@
     const ranked = (titleMatchedOnly.length ? titleMatchedOnly : scored).slice(0, 6);
 
     if (ranked.length) {
-      ytCandidateCache.set(meta.uri, ranked);
+      ytCandidateCache.set(meta.uri, { items: ranked, fetchedAt: Date.now() });
       idbSetValue(`cand:${meta.uri}`, { items: ranked, at: Date.now() });
     }
     return ranked;
@@ -1938,6 +1943,7 @@
     clearPlaybackTimers();
     audioLoadSeq++;
     adShieldMuted = false;
+    adPlaying = false;
     currentLoudnessDb = null;
     playbackMode = "none";
     if (audioEl) {
@@ -2238,6 +2244,7 @@
     ytReady = false;
     lastYtState = -1;
     adShieldMuted = false;
+    adPlaying = false;
     ytCurrentTime = startAt;
     ytDuration = Number(cand.duration) || Math.round((activeSession?.meta?.durationMs || 0) / 1000);
     lastClockBaseSec = startAt;
@@ -2311,6 +2318,7 @@
     const startAt = Math.max(0, Math.floor(pendingStartSec || 0));
     playbackMode = "audio";
     adShieldMuted = false;
+    adPlaying = false;
     currentLoudnessDb = null;
     ytReady = false;
     lastYtState = -1;
@@ -2394,32 +2402,69 @@
 
     const curCand = activeSession.candidates?.[activeSession.candIndex];
 
+    const finishAdShield = () => {
+      if (!adPlaying && !adShieldMuted) return;
+      adPlaying = false;
+      adShieldMuted = false;
+      clearTimeout(adShieldTimer);
+      adShieldTimer = null;
+      lastProgressAdvanceAt = Date.now();
+      syncSpotifyVolumeToYt(true);
+      if (activeSession && playbackMode === "iframe") {
+        if (pendingStartSec > 0 && ytReady) {
+          const jumpSec = pendingStartSec;
+          pendingStartSec = 0;
+          seekLockUntil = Date.now() + 1200;
+          postYtCommand("seekTo", [jumpSec, true]);
+        }
+        postYtCommand("playVideo");
+      }
+    };
+
+    const enterAdShield = () => {
+      if (adPlaying) return;
+      adPlaying = true;
+      adShieldMuted = true;
+      lastProgressAdvanceAt = Date.now();
+      // Ads are unskippable from a cross-origin iframe, so keep the candidate
+      // and simply ride the ad out muted instead of failing the real video.
+      postYtCommand("mute");
+      postYtCommand("playVideo");
+      clearTimeout(adShieldTimer);
+      adShieldTimer = setTimeout(() => {
+        if (!adPlaying || playbackMode !== "iframe" || !activeSession) return;
+        // The "ad" never ended: this candidate is genuinely stuck.
+        adPlaying = false;
+        adShieldMuted = false;
+        if (curCand?.videoId) failedVideoIds.add(curCand.videoId);
+        switchCandidate(1);
+      }, AD_MAX_WAIT_MS);
+    };
+
     const checkAdShield = (infoObj) => {
       if (!infoObj || typeof infoObj !== "object" || !curCand?.videoId) return;
-      const reportedId = infoObj.videoData?.video_id;
+      const reportedId = String(infoObj.videoData?.video_id || "");
       const reportedDur = Number(infoObj.duration) || 0;
-      const expectedDur = Number(curCand.duration) || 0;
-      const idMismatch = Boolean(reportedId && reportedId !== curCand.videoId);
-      const shortAdDur =
+      const expectedDur =
+        Number(curCand.duration) || Math.round((Number(activeSession?.meta?.durationMs) || 0) / 1000) || 0;
+      const idMatches = Boolean(reportedId) && reportedId === curCand.videoId;
+      const idMismatch = Boolean(reportedId) && reportedId !== curCand.videoId;
+      const durationAdLike =
         reportedDur > 0 && expectedDur > 60 && reportedDur < Math.min(95, expectedDur * 0.55);
+      const durationMatches = expectedDur > 0 && reportedDur > 0 && reportedDur >= expectedDur * 0.6;
 
-      if (idMismatch || shortAdDur) {
-        if (!adShieldMuted) {
-          adShieldMuted = true;
-          postYtCommand("mute");
-          clearTimeout(adShieldTimer);
-          adShieldTimer = setTimeout(() => {
-            if (adShieldMuted && playbackMode === "iframe" && activeSession) {
-              if (curCand.videoId) failedVideoIds.add(curCand.videoId);
-              switchCandidate(1);
-            }
-          }, 1800);
+      if (adPlaying) {
+        const switchedBack = idMatches || (!reportedId && durationMatches);
+        if (switchedBack) {
+          finishAdShield();
         }
-      } else if (adShieldMuted && reportedId && reportedId === curCand.videoId && (!expectedDur || reportedDur >= expectedDur * 0.6)) {
-        adShieldMuted = false;
-        clearTimeout(adShieldTimer);
-        adShieldTimer = null;
-        syncSpotifyVolumeToYt(true);
+        return;
+      }
+
+      // A different video id is an ad. If the iframe hides the id, a much
+      // shorter duration is the only trustworthy signal.
+      if (idMismatch || (!reportedId && durationAdLike)) {
+        enterAdShield();
       }
     };
 
@@ -2515,9 +2560,10 @@
    */
   async function getContextTracks(contextUri, _approxIndex, forceRefresh = false) {
     if (!contextUri) return null;
-    if (!forceRefresh && contextTrackCache.has(contextUri)) {
-      const cached = contextTrackCache.get(contextUri);
-      if (cached?.items?.length) return cached;
+    const cachedEntry = contextTrackCache.get(contextUri);
+    if (!forceRefresh && cachedEntry?.items?.length) {
+      const fresh = Date.now() - (Number(cachedEntry?.fetchedAt) || 0) < CONTEXT_TRACKS_TTL;
+      if (fresh) return cachedEntry;
     }
     try {
       if (contextUri.startsWith("spotify:playlist:")) {
@@ -2533,7 +2579,7 @@
           durationMs: Number(it.duration?.milliseconds) || 0,
           cover: it.album?.images?.[0]?.url || "",
         }));
-        const out = { baseIndex: 0, items };
+        const out = { baseIndex: 0, items, fetchedAt: Date.now() };
         contextTrackCache.set(contextUri, out);
         return out;
       }
@@ -2563,7 +2609,7 @@
           offset += batch.length;
           if (!batch.length || offset >= (res?.totalLength || 0) || batch.length < pageSize) break;
         }
-        const out = { baseIndex: 0, items: all };
+        const out = { baseIndex: 0, items: all, fetchedAt: Date.now() };
         contextTrackCache.set(contextUri, out);
         return out;
       }
@@ -2596,13 +2642,13 @@
               cover,
             };
           });
-          const out = { baseIndex: 0, items };
+          const out = { baseIndex: 0, items, fetchedAt: Date.now() };
           contextTrackCache.set(contextUri, out);
           return out;
         }
       }
     } catch {}
-    return null;
+    return cachedEntry?.items?.length ? cachedEntry : null;
   }
 
   function resolveCurrentPosition(items, uri, preferredIndex) {
@@ -2708,10 +2754,13 @@
       albumUri: nextItem.albumUri,
       durationMs: nextItem.durationMs,
       cover: nextItem.cover,
-      playable: nextItem.isPlayable,
+      playable:
+        typeof nextItem.isPlayable === "boolean"
+          ? nextItem.isPlayable
+          : metadataCache.get(nextItem.uri)?.playable,
     });
 
-    if (nextItem.isPlayable) {
+    if (!isItemUnplayable(nextItem)) {
       await playNativeInContext(nextItem.uri, activeSession.contextUri, nextItem.index);
       return;
     }
@@ -2775,7 +2824,7 @@
 
     const upcomingUnavail = ctx.items
       .slice(curPos + 1, curPos + 15)
-      .filter((it) => it.isPlayable === false && isTrackUri(it.uri))
+      .filter((it) => isItemUnplayable(it) && isTrackUri(it.uri))
       .slice(0, 1);
     if (!upcomingUnavail.length) return;
 
@@ -2902,6 +2951,50 @@
     });
   }
 
+  function getRouteContextUri() {
+    const path = Spicetify?.Platform?.History?.location?.pathname || window.location.pathname || "";
+    const m = path.match(/^\/(playlist|album)\/([A-Za-z0-9]{22})/);
+    if (m) return `spotify:${m[1]}:${m[2]}`;
+    if (path.startsWith("/collection")) return "spotify:collection:tracks";
+    return null;
+  }
+
+  function getContextFirstItem(contextUri) {
+    const cached = contextTrackCache.get(contextUri);
+    if (!cached?.items?.length) return undefined;
+    return cached.items.find((it) => isTrackUri(it.uri)) || null;
+  }
+
+  function isItemUnplayable(item) {
+    if (!item?.uri) return false;
+    if (typeof item.isPlayable === "boolean") return item.isPlayable === false;
+    const cached = trackCache.get(item.uri);
+    if (typeof cached?.isPlayable === "boolean") return cached.isPlayable === false;
+    return metadataCache.get(item.uri)?.playable === false;
+  }
+
+  function nativePlayContext(contextUri) {
+    stopPlayback();
+    try {
+      const res = Spicetify?.Platform?.PlayerAPI?.play({ uri: contextUri }, {}, {});
+      if (res && typeof res.catch === "function") res.catch(() => {});
+    } catch {}
+  }
+
+  function startContextItem(contextUri, items) {
+    const first = (items || []).find((it) => isTrackUri(it.uri));
+    if (!first) {
+      nativePlayContext(contextUri);
+      return;
+    }
+    lastManualActionAt = Date.now();
+    if (isItemUnplayable(first)) {
+      void playTrackUri(first.uri, { contextUri, index: first.index });
+    } else {
+      void playNativeInContext(first.uri, contextUri, first.index);
+    }
+  }
+
   function attachDomListeners() {
     injectStyles();
 
@@ -2926,7 +3019,7 @@
       if (pos < 0) return false;
 
       const target = ctx.items[pos + delta];
-      if (!target || target.isPlayable !== false || !isTrackUri(target.uri)) return false;
+      if (!target || !isItemUnplayable(target) || !isTrackUri(target.uri)) return false;
 
       e.preventDefault();
       e.stopPropagation();
@@ -3029,12 +3122,56 @@
         const actionPlay = e.target?.closest?.('main [data-testid="action-bar-row"] .main-playButton-PlayButton button');
         if (actionPlay) {
           lastManualActionAt = Date.now();
+
+          // Starting a playlist/album must not make Spotify visibly skip through
+          // greyed-out tracks. Intercept Play only when the first track needs the
+          // extension, then start that track directly so the UI never flickers.
+          const ctxUri = getRouteContextUri();
+          const shuffleOn = Boolean(Spicetify?.Player?.data?.shuffle);
+          if (ctxUri && !shuffleOn) {
+            const first = getContextFirstItem(ctxUri);
+            const pd = Spicetify?.Player?.data;
+            const nativeCtx = pd?.context?.uri || null;
+            const nativePlayingThis = nativeCtx === ctxUri && pd?.isPaused === false;
+            const nativePausedMidTrack =
+              nativeCtx === ctxUri &&
+              pd?.isPaused === true &&
+              Boolean(pd?.item?.uri) &&
+              (Number(Spicetify?.Player?.getProgress?.()) || 0) > 3000;
+            const sessionSameCtx = Boolean(activeSession && activeSession.contextUri === ctxUri);
+
+            if (!nativePlayingThis && !nativePausedMidTrack) {
+              if (first === undefined) {
+                // Tracks are still loading: take over immediately so the native
+                // player cannot race ahead and flash-skip greyed-out rows.
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                void getContextTracks(ctxUri, 0, false)
+                  .then((ctx) => startContextItem(ctxUri, ctx?.items))
+                  .catch(() => nativePlayContext(ctxUri));
+                return;
+              }
+              if (first && (isItemUnplayable(first) || sessionSameCtx)) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                if (sessionSameCtx) {
+                  togglePlayPause();
+                } else if (isItemUnplayable(first)) {
+                  void playTrackUri(first.uri, { contextUri: ctxUri, index: first.index });
+                } else {
+                  void playNativeInContext(first.uri, ctxUri, first.index);
+                }
+                return;
+              }
+            }
+          }
+
           const allRows = Array.from(
             document.querySelectorAll('main [role="row"][aria-rowindex]:not(.main-trackList-trackListHeaderRow)')
           );
           if (allRows.length > 0 && allRows.every((r) => r.dataset.puUnplayable === "true")) {
             e.preventDefault();
-            e.stopPropagation();
+            e.stopImmediatePropagation();
             if (activeSession?.meta?.uri === allRows[0].dataset.puUri) {
               togglePlayPause();
             } else {
@@ -3262,7 +3399,8 @@
           ctxUri === prev.contextUri &&
           Date.now() - lastManualActionAt > 1200 &&
           prev.duration > 0 &&
-          prev.duration - prev.progress <= 6500
+          (prev.duration - prev.progress <= 6500 ||
+            (prev.progress <= 3000 && Date.now() - (Number(prev.at) || 0) < 5000))
         ) {
           const ctx = await getContextTracks(ctxUri, prev.index || 0, false);
           if (ctx?.items?.length) {
@@ -3271,7 +3409,7 @@
             if (
               prevPos >= 0 &&
               newPos > prevPos + 1 &&
-              ctx.items.slice(prevPos + 1, newPos).every((t) => t.isPlayable === false)
+              ctx.items.slice(prevPos + 1, newPos).every((t) => isItemUnplayable(t))
             ) {
               const skipped = ctx.items[prevPos + 1];
               if (skipped && isTrackUri(skipped.uri)) {
