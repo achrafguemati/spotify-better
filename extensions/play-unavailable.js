@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.10.0";
+  const VERSION = "1.10.1";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -318,6 +318,26 @@
         -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z'/%3E%3C/svg%3E") no-repeat center / contain;
       }
       [data-pu-active-row="true"][data-pu-playing="true"] .main-trackList-rowImagePlayButton::after {
+        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z'/%3E%3C/svg%3E") no-repeat center / contain;
+      }
+
+      /* Context Play button: show a real Play/Pause control for fully-unavailable albums/playlists */
+      main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"] button {
+        position: relative;
+      }
+      main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"] button svg {
+        display: none !important;
+      }
+      main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"] button::after {
+        content: "";
+        display: block;
+        width: 24px;
+        height: 24px;
+        margin: auto;
+        background-color: currentColor;
+        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z'/%3E%3C/svg%3E") no-repeat center / contain;
+      }
+      main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"][data-pu-action-playing="true"] button::after {
         -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z'/%3E%3C/svg%3E") no-repeat center / contain;
       }
 
@@ -1506,6 +1526,53 @@
         delete row.dataset.puPlaying;
       }
     }
+    refreshActionBarPlayState();
+  }
+
+  function refreshActionBarPlayState() {
+    const wrap = document.querySelector('main [data-testid="action-bar-row"] .main-playButton-PlayButton');
+    if (!wrap) return;
+    const ctxUri = getRouteContextUri();
+    const first = ctxUri ? getContextFirstItem(ctxUri) : undefined;
+    const sessionSameCtx = Boolean(activeSession && ctxUri && activeSession.contextUri === ctxUri);
+    let needsExtension = Boolean(first && isItemUnplayable(first));
+    if (!needsExtension && ctxUri) {
+      const rows = document.querySelectorAll(
+        'main [role="row"][aria-rowindex]:not(.main-trackList-trackListHeaderRow)'
+      );
+      needsExtension =
+        rows.length > 0 && Array.from(rows).every((r) => r.dataset.puUnplayable === "true");
+    }
+    if (!needsExtension && !sessionSameCtx) {
+      const btn = wrap.querySelector("button");
+      if (btn && wrap.dataset.puWasDisabled === "true") btn.disabled = true;
+      delete wrap.dataset.puWasDisabled;
+      delete wrap.dataset.puActionPlay;
+      delete wrap.dataset.puActionPlaying;
+      return;
+    }
+    wrap.dataset.puActionPlay = "true";
+    const pd = Spicetify?.Player?.data;
+    const nativeSamePlaying = Boolean(ctxUri && pd?.context?.uri === ctxUri && pd?.isPaused === false);
+    if ((sessionSameCtx && ytPlaying) || nativeSamePlaying) wrap.dataset.puActionPlaying = "true";
+    else delete wrap.dataset.puActionPlaying;
+
+    const btn = wrap.querySelector("button");
+    if (!btn) return;
+    // Spotify renders a lock for fully-unavailable contexts and marks the
+    // control disabled, which suppresses clicks. Re-enable it so the context
+    // Play button can hand off to Play Unavailable.
+    if (btn.disabled) {
+      wrap.dataset.puWasDisabled = "true";
+      btn.disabled = false;
+    }
+    btn.removeAttribute("aria-disabled");
+    btn.setAttribute(
+      "title",
+      (sessionSameCtx && ytPlaying) || nativeSamePlaying
+        ? "Pause"
+        : `Play ${first?.name || "unavailable track"}`
+    );
   }
 
   function postYtCommand(func, args = []) {
@@ -2667,7 +2734,10 @@
       contextUri.startsWith("spotify:album:") ||
       contextUri.startsWith("spotify:collection")
     ) {
-      void getContextTracks(contextUri, 0, false).then(() => syncQueuePanel());
+      void getContextTracks(contextUri, 0, false).then(() => {
+        syncQueuePanel();
+        refreshRowActiveStates();
+      });
     }
   }
 
