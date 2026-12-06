@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.10.1";
+  const VERSION = "1.11.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -113,6 +113,10 @@
   let ytHost = null;
   let ytFrame = null;
   let ytReady = false;
+  let ytMainConfirmed = false;
+  let ytMuteGateUntil = 0;
+  let adEnteredAt = 0;
+  let adLastTime = 0;
   let ytPlaying = false;
   let ytCurrentTime = 0;
   let ytDuration = 0;
@@ -138,6 +142,8 @@
   let playRequestSeq = 0;
   let activeSession = null;
   let errorFallbackTimer = null;
+  let actionBarSyncTimer = null;
+  let audioResolveTimer = null;
   let isSeeking = false;
   let isMutatingDom = false;
 
@@ -321,7 +327,9 @@
         -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z'/%3E%3C/svg%3E") no-repeat center / contain;
       }
 
-      /* Context Play button: show a real Play/Pause control for fully-unavailable albums/playlists */
+      /* Context Play button: show a real Play/Pause control for fully-unavailable albums/playlists.
+         The icon is absolutely centred so it cannot be pushed out of the 56px button by the
+         native icon wrapper, and it is forced black to match Spotify's bright-accent buttons. */
       main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"] button {
         position: relative;
       }
@@ -330,15 +338,19 @@
       }
       main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"] button::after {
         content: "";
-        display: block;
+        position: absolute;
+        inset: 0;
         width: 24px;
         height: 24px;
         margin: auto;
-        background-color: currentColor;
+        pointer-events: none;
+        background-color: #000000;
         -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z'/%3E%3C/svg%3E") no-repeat center / contain;
+        mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z'/%3E%3C/svg%3E") no-repeat center / contain;
       }
       main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"][data-pu-action-playing="true"] button::after {
         -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z'/%3E%3C/svg%3E") no-repeat center / contain;
+        mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z'/%3E%3C/svg%3E") no-repeat center / contain;
       }
 
       /* Invisible 640x360 background player host inside viewport so Chromium & YouTube ABR unlock hd720 studio audio */
@@ -432,13 +444,15 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        margin-left: 4px;
+        margin-left: 2px;
         flex-shrink: 0;
+        width: 20px;
+        height: 20px;
+        padding: 2px;
         border: none;
         background: transparent;
         color: var(--spice-subtext, #b3b3b3);
         cursor: pointer;
-        padding: 4px;
       }
       .pu-ml-save-btn:hover {
         color: var(--spice-text, #ffffff);
@@ -1533,7 +1547,7 @@
     const wrap = document.querySelector('main [data-testid="action-bar-row"] .main-playButton-PlayButton');
     if (!wrap) return;
     const ctxUri = getRouteContextUri();
-    const first = ctxUri ? getContextFirstItem(ctxUri) : undefined;
+    const first = ctxUri ? ensureActionBarContext(ctxUri) : undefined;
     const sessionSameCtx = Boolean(activeSession && ctxUri && activeSession.contextUri === ctxUri);
     let needsExtension = Boolean(first && isItemUnplayable(first));
     if (!needsExtension && ctxUri) {
@@ -1553,7 +1567,8 @@
     }
     wrap.dataset.puActionPlay = "true";
     const pd = Spicetify?.Player?.data;
-    const nativeSamePlaying = Boolean(ctxUri && pd?.context?.uri === ctxUri && pd?.isPaused === false);
+    const nativeSameCtx = Boolean(ctxUri && pd?.context?.uri === ctxUri && pd?.item?.uri);
+    const nativeSamePlaying = nativeSameCtx && pd?.isPaused === false;
     if ((sessionSameCtx && ytPlaying) || nativeSamePlaying) wrap.dataset.puActionPlaying = "true";
     else delete wrap.dataset.puActionPlaying;
 
@@ -1567,11 +1582,12 @@
       btn.disabled = false;
     }
     btn.removeAttribute("aria-disabled");
+    const isPlayingNow = (sessionSameCtx && ytPlaying) || nativeSamePlaying;
     btn.setAttribute(
       "title",
-      (sessionSameCtx && ytPlaying) || nativeSamePlaying
+      isPlayingNow
         ? "Pause"
-        : `Play ${first?.name || "unavailable track"}`
+        : `Play ${(nativeSameCtx && pd?.item?.name) || first?.name || "unavailable track"}`
     );
   }
 
@@ -1659,6 +1675,12 @@
     }
 
     if (!ytFrame) return;
+    if (!ytMainConfirmed) {
+      // Hold the mute gate until the real video is confirmed; this is what
+      // keeps pre-roll ads silent.
+      postYtCommand("mute");
+      return;
+    }
     const vol = computeMatchedYtVolume(rawFrac);
     if (adShieldMuted) {
       postYtCommand("mute");
@@ -1738,10 +1760,10 @@
         <div class="pu-ml-title-row">
           <a class="pu-ml-title" href="#"></a>
           <span class="pu-unavail-sign" title="Unavailable on Spotify • Playing via Play Unavailable">${ICON_UNAVAIL_SIGN}</span>
+          <button type="button" class="pu-ml-save-btn" aria-label="Save to Liked Songs">${ICON_UNSAVED_SVG}</button>
         </div>
         <div class="pu-ml-artists"></div>
       </div>
-      <button type="button" class="pu-ml-save-btn" aria-label="Save to Liked Songs">${ICON_UNSAVED_SVG}</button>
     `;
     leftSlot.appendChild(leftRoot);
 
@@ -2002,6 +2024,8 @@
     errorFallbackTimer = null;
     clearTimeout(adShieldTimer);
     adShieldTimer = null;
+    clearTimeout(audioResolveTimer);
+    audioResolveTimer = null;
     clearInterval(volumeSyncTimer);
     volumeSyncTimer = null;
   }
@@ -2178,6 +2202,15 @@
         postYtCommand("playVideo");
       }
 
+      // Safety: if the real video was never confirmed (some embeds never send
+      // a usable initialDelivery), release the mute gate so audio is not lost.
+      if (!ytMainConfirmed && ytReady && !adShieldMuted && now > ytMuteGateUntil) {
+        ytMainConfirmed = true;
+        lastMuted = null;
+        lastVolume = -1;
+        syncSpotifyVolumeToYt(true);
+      }
+
       if (ytReady && !adShieldMuted && idleSinceAdvance > 9500 && !isSeeking) {
         if (curCand?.videoId) failedVideoIds.add(curCand.videoId);
         switchCandidate(1);
@@ -2193,13 +2226,20 @@
     }
 
     const tryInstance = async (baseUrl) => {
-      const data = await fetchJsonWithTimeout(`${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}`, 1800);
+      // local=true returns proxied stream URLs on the instance host. Those are
+      // CORS/first-byte friendly, support range requests, and avoid the
+      // googlevideo IP-mismatch 403s that made direct audio flaky.
+      const data = await fetchJsonWithTimeout(
+        `${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}?local=true&fields=title,lengthSeconds,loudnessDb,adaptiveFormats`,
+        5000
+      );
       const fmts = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
-      const webmAudios = fmts
-        .filter((f) => f?.url && String(f.type || "").toLowerCase().includes("audio/webm"))
+      const audios = fmts
+        .filter((f) => f?.url && /audio\//i.test(String(f.type || f.mimeType || "")))
         .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-      const picked = webmAudios.find((f) => String(f.itag) === "251") || webmAudios[0];
-      if (!picked?.url) throw new Error("No WebM Opus stream");
+      const opus = audios.filter((f) => /webm|opus/i.test(String(f.type || f.mimeType || "")));
+      const picked = opus.find((f) => String(f.itag) === "251") || opus[0] || audios[0];
+      if (!picked?.url) throw new Error("No audio stream");
       return {
         url: picked.url,
         duration: Number(data?.lengthSeconds) || 0,
@@ -2309,6 +2349,10 @@
     const startAt = Math.max(0, Math.floor(startOverride !== null ? startOverride : pendingStartSec || 0));
     playbackMode = "iframe";
     ytReady = false;
+    ytMainConfirmed = false;
+    ytMuteGateUntil = Date.now() + 12000;
+    adEnteredAt = 0;
+    adLastTime = 0;
     lastYtState = -1;
     adShieldMuted = false;
     adPlaying = false;
@@ -2346,6 +2390,11 @@
     };
 
     ifr.addEventListener("load", () => {
+      // Mute before any media can start: if YouTube serves an ad, its audio
+      // must never leak. We only unmute once the real video is confirmed.
+      try {
+        ifr.contentWindow?.postMessage(JSON.stringify({ event: "command", func: "mute", args: [] }), "*");
+      } catch {}
       sendListen();
       clearInterval(listenPollTimer);
       listenPollTimer = setInterval(() => {
@@ -2386,6 +2435,10 @@
     playbackMode = "audio";
     adShieldMuted = false;
     adPlaying = false;
+    ytMainConfirmed = true;
+    ytMuteGateUntil = 0;
+    adEnteredAt = 0;
+    adLastTime = 0;
     currentLoudnessDb = null;
     ytReady = false;
     lastYtState = -1;
@@ -2404,34 +2457,55 @@
     }
     refreshRowActiveStates();
 
-    void resolveDirectAudioStream(cand.videoId).then((streamInfo) => {
+    // Start the muted iframe right away if the direct-audio lookup is slow, so
+    // playback never waits seconds on a sluggish Invidious instance. If clean
+    // audio resolves first, it wins and the iframe is never created.
+    audioResolveTimer = setTimeout(() => {
+      audioResolveTimer = null;
       if (mySeq !== audioLoadSeq || !activeSession) return;
       if (activeSession.candidates?.[activeSession.candIndex]?.videoId !== cand.videoId) return;
+      if (hasActiveEngine()) return;
+      loadNoCookieIframe(cand, startAt);
+    }, 1600);
 
-      if (!streamInfo?.url) {
+    void resolveDirectAudioStream(cand.videoId)
+      .then((streamInfo) => {
+        if (mySeq !== audioLoadSeq || !activeSession) return;
+        if (activeSession.candidates?.[activeSession.candIndex]?.videoId !== cand.videoId) return;
+        if (ytFrame) return; // Iframe fallback already took over
+        clearTimeout(audioResolveTimer);
+        audioResolveTimer = null;
+
+        if (!streamInfo?.url) {
+          loadNoCookieIframe(cand, startAt);
+          return;
+        }
+
+        currentLoudnessDb = streamInfo.loudnessDb;
+        if (streamInfo.duration > 0) ytDuration = streamInfo.duration;
+        pendingStartSec = startAt;
+        loadStartedAt = Date.now();
+        lastProgressAdvanceAt = Date.now();
+
+        const a = ensureAudioEl();
+        playbackMode = "audio";
+        syncSpotifyVolumeToYt(true);
+        a.src = streamInfo.url;
+        volumeSyncTimer = setInterval(() => syncSpotifyVolumeToYt(false), 250);
+        startProgressWatchdog();
+
+        if (ytPlaying) {
+          void a.play().catch(() => {
+            // Wait for canplay or fall back cleanly on watchdog/error
+          });
+        }
+      })
+      .catch(() => {
+        if (mySeq !== audioLoadSeq || !activeSession || ytFrame) return;
+        clearTimeout(audioResolveTimer);
+        audioResolveTimer = null;
         loadNoCookieIframe(cand, startAt);
-        return;
-      }
-
-      currentLoudnessDb = streamInfo.loudnessDb;
-      if (streamInfo.duration > 0) ytDuration = streamInfo.duration;
-      pendingStartSec = startAt;
-      loadStartedAt = Date.now();
-      lastProgressAdvanceAt = Date.now();
-
-      const a = ensureAudioEl();
-      playbackMode = "audio";
-      syncSpotifyVolumeToYt(true);
-      a.src = streamInfo.url;
-      volumeSyncTimer = setInterval(() => syncSpotifyVolumeToYt(false), 250);
-      startProgressWatchdog();
-
-      if (ytPlaying) {
-        void a.play().catch(() => {
-          // Wait for canplay or fall back cleanly on watchdog/error
-        });
-      }
-    });
+      });
   }
 
   function switchCandidate(delta) {
@@ -2469,10 +2543,27 @@
 
     const curCand = activeSession.candidates?.[activeSession.candIndex];
 
+    const expectedDurationSec = () =>
+      Number(curCand?.duration) || Math.round((Number(activeSession?.meta?.durationMs) || 0) / 1000) || 0;
+
+    const confirmMainVideo = (reportedDur = 0) => {
+      if (reportedDur > 0) ytDuration = reportedDur;
+      if (ytMainConfirmed) return;
+      ytMainConfirmed = true;
+      lastMuted = null;
+      lastVolume = -1;
+      if (!adPlaying && playbackMode === "iframe") syncSpotifyVolumeToYt(true);
+    };
+
     const finishAdShield = () => {
       if (!adPlaying && !adShieldMuted) return;
       adPlaying = false;
       adShieldMuted = false;
+      adEnteredAt = 0;
+      adLastTime = 0;
+      ytMainConfirmed = true;
+      lastMuted = null;
+      lastVolume = -1;
       clearTimeout(adShieldTimer);
       adShieldTimer = null;
       lastProgressAdvanceAt = Date.now();
@@ -2492,6 +2583,11 @@
       if (adPlaying) return;
       adPlaying = true;
       adShieldMuted = true;
+      adEnteredAt = Date.now();
+      adLastTime = 0;
+      ytMainConfirmed = false;
+      lastMuted = null;
+      lastVolume = -1;
       lastProgressAdvanceAt = Date.now();
       // Ads are unskippable from a cross-origin iframe, so keep the candidate
       // and simply ride the ad out muted instead of failing the real video.
@@ -2512,27 +2608,34 @@
       if (!infoObj || typeof infoObj !== "object" || !curCand?.videoId) return;
       const reportedId = String(infoObj.videoData?.video_id || "");
       const reportedDur = Number(infoObj.duration) || 0;
-      const expectedDur =
-        Number(curCand.duration) || Math.round((Number(activeSession?.meta?.durationMs) || 0) / 1000) || 0;
+      const expectedDur = expectedDurationSec();
       const idMatches = Boolean(reportedId) && reportedId === curCand.videoId;
       const idMismatch = Boolean(reportedId) && reportedId !== curCand.videoId;
-      const durationAdLike =
-        reportedDur > 0 && expectedDur > 60 && reportedDur < Math.min(95, expectedDur * 0.55);
-      const durationMatches = expectedDur > 0 && reportedDur > 0 && reportedDur >= expectedDur * 0.6;
+      // Ads report their own (usually much shorter) duration. Compare as a
+      // ratio so short tracks are covered too, instead of only >60s songs.
+      const durGap =
+        expectedDur > 0 && reportedDur > 0 ? Math.abs(reportedDur - expectedDur) / expectedDur : 0;
+      const durationAdLike = expectedDur > 0 && reportedDur > 0 && durGap > 0.32;
+      const durationMatches = expectedDur > 0 && reportedDur > 0 && durGap <= 0.16;
+      const explicitAd = infoObj.adStarted === true || infoObj.adPlaying === true || infoObj.isAd === true;
 
       if (adPlaying) {
-        const switchedBack = idMatches || (!reportedId && durationMatches);
-        if (switchedBack) {
-          finishAdShield();
-        }
+        const switchedBack =
+          idMatches ||
+          infoObj.adEnded === true ||
+          (!reportedId && durationMatches);
+        if (switchedBack) finishAdShield();
         return;
       }
 
-      // A different video id is an ad. If the iframe hides the id, a much
-      // shorter duration is the only trustworthy signal.
-      if (idMismatch || (!reportedId && durationAdLike)) {
+      // A different video id is an ad. If the iframe hides the id, a duration
+      // that does not roughly match the candidate is the other reliable signal.
+      if (explicitAd || idMismatch || (!reportedId && durationAdLike)) {
         enterAdShield();
+        return;
       }
+
+      if (idMatches || (!reportedId && durationMatches)) confirmMainVideo(reportedDur);
     };
 
     if (msg.event === "onReady") {
@@ -2540,7 +2643,11 @@
       clearInterval(listenPollTimer);
       listenPollTimer = null;
       lastProgressAdvanceAt = Date.now();
-      syncSpotifyVolumeToYt(true);
+      // Stay muted until the real video is confirmed; onReady fires for ads too.
+      // If initialDelivery already confirmed the video, restore normal volume
+      // instead of muting again.
+      if (ytMainConfirmed) syncSpotifyVolumeToYt(true);
+      else postYtCommand("mute");
       postYtCommand("setPlaybackQuality", ["hd720"]);
       if (pendingStartSec > 0) {
         const jumpSec = pendingStartSec;
@@ -2597,7 +2704,25 @@
       applyPlayerState(info.playerState);
     }
 
-    if (adShieldMuted) return;
+    if (adShieldMuted) {
+      // While muted, use the ad's own clock to notice when it ends: the main
+      // video restarts near 0, or jumps past the ad's timeline. This is the
+      // cross-origin fallback for players that never report the video id.
+      if (typeof info.currentTime === "number") {
+        const t = info.currentTime;
+        if ((adLastTime > 3 && t < 1.5) || (adLastTime > 5 && t > adLastTime + 4)) {
+          finishAdShield();
+          return;
+        }
+        adLastTime = Math.max(adLastTime, t);
+      }
+      // Never keep a real track silent forever if the ad signals are missing.
+      if (adEnteredAt && Date.now() - adEnteredAt > 45000) {
+        finishAdShield();
+        return;
+      }
+      return;
+    }
 
     if (typeof info.duration === "number" && info.duration > 0) {
       ytDuration = info.duration;
@@ -2627,6 +2752,7 @@
    */
   async function getContextTracks(contextUri, _approxIndex, forceRefresh = false) {
     if (!contextUri) return null;
+    contextUri = normalizeContextUri(contextUri);
     const cachedEntry = contextTrackCache.get(contextUri);
     if (!forceRefresh && cachedEntry?.items?.length) {
       const fresh = Date.now() - (Number(cachedEntry?.fetchedAt) || 0) < CONTEXT_TRACKS_TTL;
@@ -2729,6 +2855,7 @@
 
   function preloadContext(contextUri) {
     if (!contextUri) return;
+    contextUri = normalizeContextUri(contextUri);
     if (
       contextUri.startsWith("spotify:playlist:") ||
       contextUri.startsWith("spotify:album:") ||
@@ -2753,7 +2880,7 @@
     const routeCtx = m
       ? `spotify:${m[1]}:${m[2]}`
       : path.startsWith("/collection/tracks")
-      ? "spotify:collection:tracks"
+      ? getLikedSongsUri() || "spotify:collection:tracks"
       : null;
     if (routeCtx && contextTrackCache.has(routeCtx)) {
       const idx = contextTrackCache.get(routeCtx)?.items?.find((it) => it.uri === uri)?.index ?? null;
@@ -3021,18 +3148,58 @@
     });
   }
 
+  // Spotify's Liked Songs page lives at /collection/tracks, but the native
+  // player context is the hidden "Liked Songs" playlist. `spotify:collection:tracks`
+  // is not a valid PlaylistAPI target, so every context comparison must use the
+  // real playlist URI or the Play button, skips and queue silently stop working.
+  function getLikedSongsUri() {
+    try {
+      const uri = Spicetify?.Platform?.LibraryAPI?._likedSongsUri;
+      if (typeof uri === "string" && uri.startsWith("spotify:playlist:")) return uri;
+    } catch {}
+    const pd = Spicetify?.Player?.data?.context;
+    if (pd?.uri && pd?.metadata && (pd.metadata["format_list_type"] === "liked-songs" || pd.metadata["liked_songs_collection_uri"])) {
+      return pd.uri;
+    }
+    return null;
+  }
+
+  function normalizeContextUri(contextUri) {
+    if (!contextUri) return contextUri;
+    if (contextUri.startsWith("spotify:collection")) return getLikedSongsUri() || contextUri;
+    return contextUri;
+  }
+
   function getRouteContextUri() {
     const path = Spicetify?.Platform?.History?.location?.pathname || window.location.pathname || "";
     const m = path.match(/^\/(playlist|album)\/([A-Za-z0-9]{22})/);
     if (m) return `spotify:${m[1]}:${m[2]}`;
-    if (path.startsWith("/collection")) return "spotify:collection:tracks";
+    if (path === "/collection/tracks") return getLikedSongsUri() || "spotify:collection:tracks";
     return null;
   }
 
   function getContextFirstItem(contextUri) {
-    const cached = contextTrackCache.get(contextUri);
+    const cached = contextTrackCache.get(normalizeContextUri(contextUri));
     if (!cached?.items?.length) return undefined;
     return cached.items.find((it) => isTrackUri(it.uri)) || null;
+  }
+
+  // The action bar can be ready before the Liked Songs URI is available, which
+  // used to leave the page permanently undetected. Retry hydration lazily and
+  // refresh the button as soon as the track list arrives.
+  let lastActionBarHydrateAt = 0;
+  function ensureActionBarContext(contextUri) {
+    if (!contextUri) return undefined;
+    const cached = contextTrackCache.get(normalizeContextUri(contextUri));
+    if (cached?.items?.length) return cached.items.find((it) => isTrackUri(it.uri)) || null;
+    const now = Date.now();
+    if (now - lastActionBarHydrateAt > 4000) {
+      lastActionBarHydrateAt = now;
+      void getContextTracks(contextUri, 0, false)
+        .then(() => refreshActionBarPlayState())
+        .catch(() => {});
+    }
+    return undefined;
   }
 
   function isItemUnplayable(item) {
@@ -3380,6 +3547,13 @@
     });
     document.addEventListener("scroll", scheduleScan, true);
     scanVisibleRows();
+
+    // React can re-render the action bar after our scan and discard the
+    // data-pu-* state, leaving the Play button visually stale. A cheap pass
+    // keeps the icon/title/pause state honest without rescanning every row.
+    if (!actionBarSyncTimer) {
+      actionBarSyncTimer = setInterval(() => refreshActionBarPlayState(), 1000);
+    }
   }
 
   function registerContextMenu() {
@@ -3521,7 +3695,7 @@
       const path = Spicetify?.Platform?.History?.location?.pathname || "";
       const m = path.match(/^\/(playlist|album)\/([A-Za-z0-9]+)$/);
       if (m) preloadContext(`spotify:${m[1]}:${m[2]}`);
-      else if (path.startsWith("/collection/tracks")) preloadContext("spotify:collection:tracks");
+      else if (path.startsWith("/collection/tracks")) preloadContext(getLikedSongsUri() || "spotify:collection:tracks");
     };
 
     if (!routeListenerAttached && Spicetify?.Platform?.History?.listen) {
