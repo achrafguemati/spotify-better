@@ -6,12 +6,13 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.11.1";
+  const VERSION = "1.11.2";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
   const YT_CANDIDATES_TTL = 6 * 60 * 60 * 1000;
-  const AD_MAX_WAIT_MS = 120 * 1000;
+  const AD_MAX_WAIT_MS = 5 * 60 * 1000;
+  const UNCONFIRMED_MAX_MS = 180 * 1000;
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
   const SEARCH_DEFS = ["searchDesktop", "searchModalResults", "searchTracks"];
 
@@ -114,9 +115,10 @@
   let ytFrame = null;
   let ytReady = false;
   let ytMainConfirmed = false;
-  let ytMuteGateUntil = 0;
   let adEnteredAt = 0;
   let adLastTime = 0;
+  let unconfirmedSince = 0;
+  let lastUnconfirmedTime = -1;
   let ytPlaying = false;
   // True while the user has explicitly paused the fallback engine. Late
   // "playing"/time-advance reports from the iframe must not silently undo it.
@@ -909,12 +911,22 @@
       ) {
         score += 65;
       } else {
+        // Compare whole words, never substrings: short words like "el" would
+        // otherwise match inside unrelated words (e.g. "officiel") and let
+        // completely different songs through as fallback candidates.
         const words = targetTitle.split(" ").filter((w) => w.length >= 2);
-        const hits = words.filter(
-          (w) => normCandTitle.includes(w) || spacelessCandTitle.includes(w)
-        ).length;
-        if (words.length) score += Math.round((hits / words.length) * 45);
-        if (hits === 0) {
+        const strongWords = words.filter((w) => w.length >= 3);
+        const countWord = (w) =>
+          new RegExp(`(?:^|\\s)${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`).test(
+            normCandTitle
+          );
+        const hits = words.filter(countWord).length;
+        const strongHits = strongWords.filter(countWord).length;
+        const denom = strongWords.length || words.length;
+        const num = strongWords.length ? strongHits : hits;
+        if (denom) score += Math.round((num / denom) * 45);
+        const enough = denom ? num >= Math.max(1, Math.ceil(denom * 0.6)) : true;
+        if (!enough) {
           score -= 260;
           titleMatched = false;
         }
@@ -2206,17 +2218,16 @@
         return;
       }
 
-      if (ytReady && lastYtState === -1 && idleSinceLoad > 1200 && idleSinceLoad < 2200) {
-        postYtCommand("playVideo");
+      // A ready player that never confirms the real video is almost always
+      // sitting on a long ad. Ride it out muted, but do not wait forever.
+      if (!ytMainConfirmed && ytReady && now - unconfirmedSince > UNCONFIRMED_MAX_MS) {
+        if (curCand?.videoId) failedVideoIds.add(curCand.videoId);
+        switchCandidate(1);
+        return;
       }
 
-      // Safety: if the real video was never confirmed (some embeds never send
-      // a usable initialDelivery), release the mute gate so audio is not lost.
-      if (!ytMainConfirmed && ytReady && !adShieldMuted && now > ytMuteGateUntil) {
-        ytMainConfirmed = true;
-        lastMuted = null;
-        lastVolume = -1;
-        syncSpotifyVolumeToYt(true);
+      if (ytReady && lastYtState === -1 && idleSinceLoad > 1200 && idleSinceLoad < 2200) {
+        postYtCommand("playVideo");
       }
 
       if (ytReady && !adShieldMuted && idleSinceAdvance > 9500 && !isSeeking) {
@@ -2362,7 +2373,8 @@
     playbackMode = "iframe";
     ytReady = false;
     ytMainConfirmed = false;
-    ytMuteGateUntil = Date.now() + 12000;
+    unconfirmedSince = Date.now();
+    lastUnconfirmedTime = -1;
     adEnteredAt = 0;
     adLastTime = 0;
     lastYtState = -1;
@@ -2448,7 +2460,6 @@
     adShieldMuted = false;
     adPlaying = false;
     ytMainConfirmed = true;
-    ytMuteGateUntil = 0;
     adEnteredAt = 0;
     adLastTime = 0;
     currentLoudnessDb = null;
@@ -2647,7 +2658,15 @@
         return;
       }
 
-      if (idMatches || (!reportedId && durationMatches)) confirmMainVideo(reportedDur);
+      // Only treat the main video as confirmed once the player is actually
+      // playing it (state 1). The initial delivery arrives in buffering state
+      // (3) *before* a preroll ad; confirming there unmutes the ad.
+      if (
+        (idMatches || (!reportedId && durationMatches)) &&
+        Number(infoObj.playerState) === 1
+      ) {
+        confirmMainVideo(reportedDur);
+      }
     };
 
     if (msg.event === "onReady") {
@@ -2747,13 +2766,23 @@
       return;
     }
 
-    if (typeof info.duration === "number" && info.duration > 0) {
+    if (ytMainConfirmed && typeof info.duration === "number" && info.duration > 0) {
       ytDuration = info.duration;
       if (!isSeeking) updateProgressUi();
     }
 
     if (typeof info.currentTime === "number") {
       const now = Date.now();
+      if (!ytMainConfirmed) {
+        // An unconfirmed stream is usually a preroll ad. Keep the visible
+        // position frozen and the iframe muted, but track the ad's own clock so
+        // the watchdog knows the stream is alive and does not churn candidates.
+        if (Number.isFinite(info.currentTime) && info.currentTime !== lastUnconfirmedTime) {
+          lastUnconfirmedTime = info.currentTime;
+          lastProgressAdvanceAt = now;
+        }
+        return;
+      }
       if (isSeeking || now < seekLockUntil) {
         if (Math.abs(info.currentTime - ytCurrentTime) > 2.0) return;
       }
