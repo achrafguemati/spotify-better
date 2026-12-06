@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.11.0";
+  const VERSION = "1.11.1";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -118,6 +118,10 @@
   let adEnteredAt = 0;
   let adLastTime = 0;
   let ytPlaying = false;
+  // True while the user has explicitly paused the fallback engine. Late
+  // "playing"/time-advance reports from the iframe must not silently undo it.
+  let userPaused = false;
+  let lastPauseReassertAt = 0;
   let ytCurrentTime = 0;
   let ytDuration = 0;
   let lastYtState = -1;
@@ -2062,6 +2066,7 @@
   function stopPlayback(clearSaved = true) {
     teardownEngines();
     ytPlaying = false;
+    userPaused = false;
     ytCurrentTime = 0;
     ytDuration = 0;
     lastClockBaseSec = 0;
@@ -2092,6 +2097,7 @@
       lastClockBaseAt = Date.now();
       lastProgressAdvanceAt = Date.now();
       ytPlaying = true;
+      userPaused = false;
       updateProgressUi();
       updatePlayButtonUi();
       if (playbackMode === "audio" && audioEl) {
@@ -2109,6 +2115,7 @@
   function togglePlayPause() {
     if (!activeSession) return;
     if (ytPlaying) {
+      userPaused = true;
       ytPlaying = false;
       updatePlayButtonUi();
       refreshRowActiveStates();
@@ -2120,6 +2127,7 @@
       persistLastSession(true);
     } else {
       pauseNativeSpotify();
+      userPaused = false;
       ytPlaying = true;
       lastProgressAdvanceAt = Date.now();
       updatePlayButtonUi();
@@ -2295,6 +2303,10 @@
     a.addEventListener("playing", () => {
       if (playbackMode !== "audio" || !activeSession) return;
       ytReady = true;
+      if (userPaused) {
+        a.pause();
+        return;
+      }
       ytPlaying = true;
       lastProgressAdvanceAt = Date.now();
       pauseNativeSpotify();
@@ -2575,7 +2587,7 @@
           seekLockUntil = Date.now() + 1200;
           postYtCommand("seekTo", [jumpSec, true]);
         }
-        postYtCommand("playVideo");
+        if (!userPaused) postYtCommand("playVideo");
       }
     };
 
@@ -2670,6 +2682,16 @@
     const applyPlayerState = (st) => {
       lastYtState = st;
       if (st === 1) {
+        if (userPaused) {
+          // A late "playing" report (the pause command was still in flight)
+          // must not resurrect playback the user just stopped. Re-assert the
+          // pause, throttled so we do not spam the iframe.
+          if (Date.now() - lastPauseReassertAt > 600) {
+            lastPauseReassertAt = Date.now();
+            postYtCommand("pauseVideo");
+          }
+          return;
+        }
         ytPlaying = true;
         lastClockBaseSec = ytCurrentTime;
         lastClockBaseAt = Date.now();
@@ -2680,6 +2702,7 @@
         ytPlaying = false;
         persistLastSession(true);
       } else if (st === 3) {
+        if (userPaused) return;
         ytPlaying = true;
       } else if (st === 0 && activeSession) {
         if (adShieldMuted) return;
@@ -2740,7 +2763,7 @@
       lastClockBaseAt = now;
       if (advancing) {
         lastProgressAdvanceAt = now;
-        if (!ytPlaying) applyPlayerState(1);
+        if (!ytPlaying && !userPaused) applyPlayerState(1);
       }
       if (!isSeeking) updateProgressUi();
       persistLastSession(false);
@@ -2996,6 +3019,7 @@
 
     pendingStartSec = startSec;
     ytPlaying = !opts.paused;
+    userPaused = Boolean(opts.paused);
     ytCurrentTime = startSec;
     ytDuration = durSec;
     lastClockBaseSec = startSec;
