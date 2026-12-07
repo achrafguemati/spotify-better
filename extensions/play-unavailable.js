@@ -6,11 +6,17 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.11.4";
+  const VERSION = "1.11.5";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
   const YT_CANDIDATES_TTL = 6 * 60 * 60 * 1000;
+  const DIRECT_AUDIO_TTL = 3 * 60 * 60 * 1000;
+  const DIRECT_AUDIO_FAIL_TTL = 2 * 60 * 1000;
+  const AUDIO_CHUNK_SIZE = 64 * 1024;
+  const AUDIO_SEEK_WINDOW = 96 * 1024;
+  const AUDIO_BUFFER_AHEAD_SEC = 45;
+  const STORAGE_DIRECT_AUDIO = "pu:directAudio:v1";
   const AD_MAX_WAIT_MS = 5 * 60 * 1000;
   const UNCONFIRMED_MAX_MS = 180 * 1000;
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -97,6 +103,7 @@
   const contextTrackCache = new Map();
   const ytCandidateCache = new Map();
   const directAudioCache = new Map();
+  const directAudioFailures = new Map();
   const failedVideoIds = new Set();
 
   let contextMenuRegistered = false;
@@ -105,9 +112,9 @@
   let barMirrors = null;
   let playbackMode = "none"; // "none" | "audio" | "iframe"
   let audioEl = null;
+  let audioStream = null;
   let audioLoadSeq = 0;
   let currentLoudnessDb = null;
-  let directAudioCooldownUntil = 0;
   let adShieldMuted = false;
   let adShieldTimer = null;
   let adPlaying = false;
@@ -167,6 +174,21 @@
     } catch {
       console[isError ? "error" : "log"]("[play-unavailable]", msg);
     }
+  }
+
+  function debugLog(...args) {
+    if (!window.__PU_DEBUG) return;
+    console.log(
+      "[pu-debug]",
+      ...args.map((a) => {
+        if (a === null || typeof a !== "object") return a;
+        try {
+          return JSON.stringify(a);
+        } catch {
+          return String(a);
+        }
+      })
+    );
   }
 
   function isTrackUri(uri) {
@@ -1879,14 +1901,18 @@
       lastProgressAdvanceAt = Date.now();
       updateProgressUi();
       if (playbackMode === "audio" && audioEl && audioEl.src) {
-        try {
-          if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
-            audioEl.currentTime = Math.min(audioEl.duration, targetSec);
-          } else {
+        if (audioStream && seekChunkedAudio(targetSec)) {
+          // Chunked engine restarts at the nearest cluster when needed.
+        } else {
+          try {
+            if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+              audioEl.currentTime = Math.min(audioEl.duration, targetSec);
+            } else {
+              pendingStartSec = targetSec;
+            }
+          } catch {
             pendingStartSec = targetSec;
           }
-        } catch {
-          pendingStartSec = targetSec;
         }
       } else if (!ytFrame && activeSession?.candidates?.length) {
         pendingStartSec = targetSec;
@@ -1908,6 +1934,9 @@
         seekLockUntil = Date.now() + 950;
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
+        if (playbackMode === "audio" && audioStream) {
+          seekChunkedAudio(ytCurrentTime);
+        }
       };
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
@@ -2062,6 +2091,7 @@
 
   function teardownEngines() {
     clearPlaybackTimers();
+    resetAudioStream();
     audioLoadSeq++;
     adShieldMuted = false;
     adPlaying = false;
@@ -2117,6 +2147,7 @@
   function handlePlaybackEnded() {
     if (!activeSession) return;
     const repeatMode = Number(Spicetify?.Player?.getRepeat?.()) || 0;
+    debugLog("ended", { repeatMode, playbackMode, hasStream: Boolean(audioStream?.info), t: ytCurrentTime });
     if (repeatMode === 2) {
       ytCurrentTime = 0;
       lastClockBaseSec = 0;
@@ -2126,7 +2157,15 @@
       userPaused = false;
       updateProgressUi();
       updatePlayButtonUi();
-      if (playbackMode === "audio" && audioEl) {
+      if (playbackMode === "audio" && audioStream?.info) {
+        const info = audioStream.info;
+        const seq = ++audioLoadSeq;
+        seekLockUntil = Date.now() + 6500;
+        void startChunkedAudio(info, 0, seq).catch(() => {
+          if (seq !== audioLoadSeq || !activeSession) return;
+          failAudioStream("Repeat failed");
+        });
+      } else if (playbackMode === "audio" && audioEl) {
         audioEl.currentTime = 0;
         void audioEl.play().catch(() => {});
       } else {
@@ -2201,9 +2240,18 @@
         const curCand = activeSession.candidates?.[activeSession.candIndex];
         const idleSinceLoad = now - loadStartedAt;
         const idleSinceAdvance = now - Math.max(loadStartedAt, lastProgressAdvanceAt);
-        if ((!ytReady && idleSinceLoad > 3200) || (idleSinceAdvance > 4500 && !isSeeking)) {
+        // Give the chunked engine time to fetch its init segment (or a seek
+        // window) before declaring it stalled; once it has started, 4-5 s is
+        // a real stall.
+        const startupGrace = audioStream && !audioStream.started ? 12000 : 4000;
+        if (
+          (!ytReady && idleSinceLoad > startupGrace) ||
+          (idleSinceAdvance > Math.max(startupGrace, 5000) && !isSeeking)
+        ) {
           if (curCand) {
-            directAudioCooldownUntil = Date.now() + 5 * 60 * 1000;
+            if (curCand.videoId) {
+              directAudioFailures.set(curCand.videoId, Date.now() + 10 * 60 * 1000);
+            }
             loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
           }
         }
@@ -2251,32 +2299,82 @@
     }, 250);
   }
 
+  function loadDirectAudioCache() {
+    try {
+      const raw = sessionStorage.getItem(STORAGE_DIRECT_AUDIO);
+      if (!raw) return;
+      const items = JSON.parse(raw);
+      if (!Array.isArray(items)) return;
+      const now = Date.now();
+      for (const entry of items) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [videoId, info] = entry;
+        if (!videoId || !info?.url) continue;
+        if (!(now - Number(info.fetchedAt) < DIRECT_AUDIO_TTL)) continue;
+        directAudioCache.set(videoId, info);
+      }
+    } catch {}
+  }
+
+  function saveDirectAudioCache() {
+    try {
+      const now = Date.now();
+      const items = [];
+      for (const [videoId, info] of directAudioCache) {
+        if (info?.url && now - Number(info.fetchedAt) < DIRECT_AUDIO_TTL) {
+          items.push([videoId, info]);
+        }
+      }
+      sessionStorage.setItem(STORAGE_DIRECT_AUDIO, JSON.stringify(items.slice(-30)));
+      debugLog("cache saved", { items: items.length, bytes: JSON.stringify(items).length });
+    } catch (error) {
+      debugLog("cache save failed", { error: String(error) });
+    }
+  }
+
   async function resolveDirectAudioStream(videoId) {
-    if (Date.now() < directAudioCooldownUntil) return null;
     const cached = directAudioCache.get(videoId);
-    if (cached && Date.now() - cached.fetchedAt < 20 * 60 * 1000) {
+    debugLog("resolve", { videoId, cached: Boolean(cached), map: directAudioCache.size });
+    if (cached && Date.now() - cached.fetchedAt < DIRECT_AUDIO_TTL) {
       return cached;
     }
+    const failedUntil = directAudioFailures.get(videoId) || 0;
+    if (Date.now() < failedUntil) return null;
 
     const tryInstance = async (baseUrl) => {
       // local=true returns proxied stream URLs on the instance host. Those are
       // CORS/first-byte friendly, support range requests, and avoid the
       // googlevideo IP-mismatch 403s that made direct audio flaky.
-      const data = await fetchJsonWithTimeout(
-        `${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}?local=true&fields=title,lengthSeconds,loudnessDb,adaptiveFormats`,
-        5000
-      );
+      let data = null;
+      let lastError = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          data = await fetchJsonWithTimeout(
+            `${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}?local=true`,
+            8000
+          );
+          break;
+        } catch (error) {
+          lastError = error;
+          if (attempt === 0) await new Promise((r) => setTimeout(r, 500));
+        }
+      }
+      if (!data) throw lastError || new Error("No video data");
+
       const fmts = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
       const audios = fmts
         .filter((f) => f?.url && /audio\//i.test(String(f.type || f.mimeType || "")))
         .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
       const opus = audios.filter((f) => /webm|opus/i.test(String(f.type || f.mimeType || "")));
-      const picked = opus.find((f) => String(f.itag) === "251") || opus[0] || audios[0];
+      const picked = opus.find((f) => String(f.itag) === "251") || opus[0] || null;
       if (!picked?.url) throw new Error("No audio stream");
       return {
         url: picked.url,
+        mime: String(picked.type || picked.mimeType || ""),
         duration: Number(data?.lengthSeconds) || 0,
         loudnessDb: typeof data?.loudnessDb === "number" ? data.loudnessDb : null,
+        bitrate: Number(picked.bitrate) || 0,
+        contentLength: Number(picked.contentLength) || 0,
         fetchedAt: Date.now(),
       };
     };
@@ -2284,11 +2382,485 @@
     try {
       const res = await Promise.any(INVIDIOUS_INSTANCES.map((inst) => tryInstance(inst)));
       directAudioCache.set(videoId, res);
+      saveDirectAudioCache();
       return res;
     } catch {
+      directAudioFailures.set(videoId, Date.now() + DIRECT_AUDIO_FAIL_TTL);
       return null;
     }
   }
+
+  function readEbmlVint(u8, pos) {
+    if (pos < 0 || pos >= u8.length) return null;
+    const first = u8[pos];
+    if (!first) return null;
+    let len = 1;
+    let mask = 0x80;
+    while (len <= 8 && !(first & mask)) {
+      len++;
+      mask >>= 1;
+    }
+    if (len > 8 || pos + len > u8.length) return null;
+    let value = first & (mask - 1);
+    for (let i = 1; i < len; i++) value = value * 256 + u8[pos + i];
+    return { value, len };
+  }
+
+  function findWebmClusters(buffer, baseOffset = 0) {
+    const u8 = new Uint8Array(buffer);
+    const clusters = [];
+    for (let i = 0; i + 8 < u8.length; i++) {
+      if (u8[i] !== 0x1f || u8[i + 1] !== 0x43 || u8[i + 2] !== 0xb6 || u8[i + 3] !== 0x75) {
+        continue;
+      }
+      const size = readEbmlVint(u8, i + 4);
+      if (!size) continue;
+      let pos = i + 4 + size.len;
+      let timeMs = null;
+      const scanEnd = Math.min(u8.length - 2, pos + 64);
+      for (let k = pos; k < scanEnd; k++) {
+        if (u8[k] !== 0xe7) continue;
+        const ts = readEbmlVint(u8, k + 1);
+        if (!ts || ts.len > 4 || ts.value < 1 || ts.value > 8) continue;
+        const end = k + 1 + ts.len + ts.value;
+        if (end > u8.length) continue;
+        let value = 0;
+        for (let j = 0; j < ts.value; j++) value = value * 256 + u8[k + 1 + ts.len + j];
+        if (value >= 0 && value < 24 * 60 * 60 * 1000) {
+          timeMs = value;
+          break;
+        }
+      }
+      clusters.push({ offset: baseOffset + i, timeMs });
+    }
+    return clusters;
+  }
+
+  async function fetchAudioRange(url, start, end, signal) {
+    // A stalled proxy connection must not freeze the pump forever. Combine
+    // the caller's abort signal with a generous per-request timeout.
+    let reqSignal = signal;
+    if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) {
+      const timeout = AbortSignal.timeout(15000);
+      reqSignal =
+        signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : signal || timeout;
+    }
+    const res = await fetch(url, {
+      headers: { Range: `bytes=${start}-${end}` },
+      signal: reqSignal,
+    });
+    if (res.status === 416) {
+      return { buffer: new ArrayBuffer(0), status: res.status, eof: true };
+    }
+    // Some proxies ignore Range and return the whole file; appending that
+    // after earlier chunks would corrupt the stream.
+    if (res.status === 200 && start > 0) throw new Error("Range request ignored");
+    if (!res.ok && res.status !== 206) throw new Error(`HTTP ${res.status}`);
+    const buffer = await res.arrayBuffer();
+    return {
+      buffer,
+      status: res.status,
+      eof: res.status === 200 || buffer.byteLength < end - start + 1,
+    };
+  }
+
+  function appendAudioBuffer(sb, buffer) {
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      const done = () => {
+        cleanup();
+        resolve();
+      };
+      const fail = () => {
+        cleanup();
+        reject(new Error("SourceBuffer append failed"));
+      };
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        timer = null;
+        sb.removeEventListener("updateend", done);
+        sb.removeEventListener("error", fail);
+      };
+      sb.addEventListener("updateend", done);
+      sb.addEventListener("error", fail);
+      // If the buffer was detached (e.g. replaced by a new MediaSource) it may
+      // never fire updateend; don't leave the pump awaiting forever.
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("SourceBuffer append timed out"));
+      }, 10000);
+      try {
+        sb.appendBuffer(buffer);
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
+    });
+  }
+
+  function resetAudioStream() {
+    const stream = audioStream;
+    audioStream = null;
+    if (!stream) return;
+    stream.aborted = true;
+    try {
+      stream.ctrl?.abort();
+    } catch {}
+    if (stream.objectUrl) {
+      const url = stream.objectUrl;
+      // Delay revocation so a late error event from the old source cannot
+      // tear down the stream that just replaced it.
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {}
+      }, 2000);
+    }
+  }
+
+  function failAudioStream(reason) {
+    debugLog("fail", { reason, playbackMode, t: ytCurrentTime, hasSession: Boolean(activeSession) });
+    if (!activeSession || playbackMode !== "audio") return;
+    const cand = activeSession.candidates?.[activeSession.candIndex];
+    const at = Math.floor(ytCurrentTime || pendingStartSec || 0);
+    // "No seek cluster" is a structural limitation of the file, not a broken
+    // stream: keep the cached stream so later seeks can still use the engine.
+    if (cand?.videoId && reason !== "No seek cluster") {
+      directAudioFailures.set(cand.videoId, Date.now() + 10 * 60 * 1000);
+      directAudioCache.delete(cand.videoId);
+      saveDirectAudioCache();
+    }
+    resetAudioStream();
+    if (cand) {
+      loadNoCookieIframe(cand, at);
+    } else {
+      switchCandidate(1);
+    }
+  }
+
+  async function pumpAudioChunks(stream, seq) {
+    const sb = stream.sb;
+    let failures = 0;
+    while (!stream.aborted && seq === audioLoadSeq && activeSession) {
+      if (stream.total > 0 && stream.offset >= stream.total) break;
+
+      // Keep roughly AUDIO_BUFFER_AHEAD_SEC buffered ahead of playback. The
+      // proxy delivers ~30 KB/s; this leaves a wide margin against jitter.
+      if (sb.buffered.length && audioEl) {
+        const ct = audioEl.currentTime || 0;
+        let end = 0;
+        for (let i = 0; i < sb.buffered.length; i++) {
+          if (sb.buffered.start(i) <= ct + 1 && sb.buffered.end(i) >= ct - 1) {
+            end = sb.buffered.end(i);
+            break;
+          }
+        }
+        if (!end) end = sb.buffered.end(sb.buffered.length - 1);
+        if (end - ct > AUDIO_BUFFER_AHEAD_SEC) {
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
+      }
+
+      const start = stream.offset;
+      const end =
+        stream.total > 0
+          ? Math.min(stream.total - 1, start + AUDIO_CHUNK_SIZE - 1)
+          : start + AUDIO_CHUNK_SIZE - 1;
+      let res;
+      try {
+        res = await fetchAudioRange(stream.url, start, end, stream.ctrl.signal);
+      } catch (error) {
+        if (stream.aborted || seq !== audioLoadSeq) return;
+        failures++;
+        if (failures >= 3) {
+          failAudioStream("Audio stream stalled");
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+      if (stream.aborted || seq !== audioLoadSeq) return;
+      failures = 0;
+      if (!res.buffer.byteLength) break;
+      try {
+        await appendAudioBuffer(sb, res.buffer);
+      } catch (error) {
+        if (stream.aborted || seq !== audioLoadSeq) return;
+        failAudioStream("Audio buffer rejected");
+        return;
+      }
+      stream.offset += res.buffer.byteLength;
+      if (res.eof) break;
+    }
+    if (!stream.aborted && stream.ms?.readyState === "open") {
+      try {
+        stream.ms.endOfStream();
+      } catch {}
+    }
+    debugLog("pump done", { offset: stream.offset, total: stream.total, aborted: stream.aborted });
+  }
+
+  async function startChunkedAudio(streamInfo, startAt, seq) {
+    debugLog("start", { startAt, seq, url: String(streamInfo.url).slice(0, 60) });
+    const a = ensureAudioEl();
+    resetAudioStream();
+    try {
+      a.pause();
+    } catch {}
+
+    const ctrl = new AbortController();
+    const estimatedTotal =
+      streamInfo.contentLength ||
+      (streamInfo.duration && streamInfo.bitrate
+        ? Math.round((streamInfo.duration * streamInfo.bitrate) / 8)
+        : 0);
+    const stream = {
+      info: streamInfo,
+      url: streamInfo.url,
+      duration: streamInfo.duration || 0,
+      bitrate: streamInfo.bitrate || 0,
+      total: streamInfo.contentLength || 0,
+      estimatedTotal,
+      ctrl,
+      aborted: false,
+      offset: 0,
+      objectUrl: null,
+      ms: null,
+      sb: null,
+      started: false,
+      initBytes: null,
+      startTime: 0,
+      seq,
+    };
+    audioStream = stream;
+
+    // A seek restarts the engine; refresh the watchdog clock so the old
+    // stream's start time cannot expire the new one mid-fetch.
+    ytReady = false;
+    loadStartedAt = Date.now();
+    lastProgressAdvanceAt = Date.now();
+
+    const ms = new MediaSource();
+    stream.ms = ms;
+    const objectUrl = URL.createObjectURL(ms);
+    stream.objectUrl = objectUrl;
+    pendingStartSec = 0;
+    a.src = objectUrl;
+
+    const opened = await Promise.race([
+      new Promise((resolve) => ms.addEventListener("sourceopen", () => resolve(true), { once: true })),
+      new Promise((resolve) => setTimeout(() => resolve(false), 4000)),
+    ]);
+    if (!opened) throw new Error("MediaSource did not open");
+    if (stream.aborted || seq !== audioLoadSeq) return;
+
+    let sb;
+    try {
+      sb = ms.addSourceBuffer('audio/webm; codecs="opus"');
+    } catch {
+      sb = ms.addSourceBuffer("audio/webm");
+    }
+    stream.sb = sb;
+
+    const firstEnd = Math.min(
+      (stream.total || AUDIO_CHUNK_SIZE) - 1,
+      AUDIO_CHUNK_SIZE - 1
+    );
+    const likelySeek = (startAt || 0) > 2.5;
+    const initFetchEnd = likelySeek
+      ? Math.min(firstEnd, 8191)
+      : firstEnd;
+    const first = await fetchAudioRange(stream.url, 0, initFetchEnd, ctrl.signal);
+    if (stream.aborted || seq !== audioLoadSeq) return;
+    const firstBuf = first.buffer;
+    if (!firstBuf.byteLength) throw new Error("Empty audio stream");
+
+    const firstClusters = findWebmClusters(firstBuf);
+    const firstCluster = firstClusters.find((c) => c.timeMs !== null) || firstClusters[0] || null;
+    const initEnd =
+      firstCluster && firstCluster.offset > 0
+        ? firstCluster.offset
+        : Math.min(1024, firstBuf.byteLength);
+    stream.initBytes = firstBuf.slice(0, initEnd);
+    const firstSec =
+      stream.bitrate > 0 ? (firstBuf.byteLength * 8) / stream.bitrate : 4;
+    const resumeAt = Math.max(0, startAt || 0);
+
+    let appendBuffer = firstBuf;
+    let nextOffset = firstBuf.byteLength;
+    let startTime = resumeAt;
+
+    if (
+      resumeAt > Math.max(0.75, firstSec * 0.8) &&
+      stream.estimatedTotal > 0 &&
+      stream.bitrate > 0
+    ) {
+      const targetByte = Math.min(
+        stream.estimatedTotal - 1,
+        Math.max(0, Math.floor((resumeAt * stream.bitrate) / 8))
+      );
+      // End the window slightly past the estimated byte position so the
+      // requested moment is covered even when the bitrate estimate is low.
+      const windowEnd = Math.min(stream.estimatedTotal - 1, targetByte + 8191);
+      const windowStart = Math.max(0, targetByte - AUDIO_SEEK_WINDOW + 1);
+      let winBuf;
+      if (windowStart === 0 && windowEnd < firstBuf.byteLength) {
+        // The initial fetch already covers this window.
+        winBuf = firstBuf;
+      } else {
+        const win = await fetchAudioRange(stream.url, windowStart, windowEnd, ctrl.signal);
+        if (stream.aborted || seq !== audioLoadSeq) return;
+        winBuf = win.buffer;
+      }
+      if (winBuf.byteLength) {
+        const targetMs = resumeAt * 1000 + 50;
+        const clusters = findWebmClusters(winBuf, windowStart).filter((c) => c.timeMs !== null);
+        let chosen = null;
+        for (const c of clusters) {
+          if (c.timeMs <= targetMs) chosen = c;
+        }
+        debugLog("seek window", {
+          windowStart,
+          windowEnd,
+          bytes: winBuf.byteLength,
+          clusters: clusters.length,
+          targetMs,
+          chosen: chosen?.timeMs ?? null,
+        });
+        if (chosen) {
+          appendBuffer = winBuf.slice(chosen.offset - windowStart);
+          nextOffset = windowStart + winBuf.byteLength;
+          startTime = chosen.timeMs / 1000;
+        } else {
+          let resolved = false;
+          if (windowStart > 0) {
+            // No cluster at or before the target inside the window. Probe the
+            // bytes just before it so playback starts near the requested spot
+            // instead of jumping ahead to the next cluster.
+            const probeStart = Math.max(0, windowStart - 65536);
+            const probe = await fetchAudioRange(
+              stream.url,
+              probeStart,
+              windowStart - 1,
+              ctrl.signal
+            );
+            if (stream.aborted || seq !== audioLoadSeq) return;
+            const prev = findWebmClusters(probe.buffer, probeStart)
+              .filter((c) => c.timeMs !== null && c.timeMs <= targetMs)
+              .pop();
+            // Only merge if the earlier cluster is close enough that the gap
+            // does not cost several extra seconds of download.
+            if (prev && resumeAt - prev.timeMs / 1000 <= 8) {
+              const head = new Uint8Array(probe.buffer, prev.offset - probeStart);
+              const merged = new Uint8Array(head.byteLength + winBuf.byteLength);
+              merged.set(head, 0);
+              merged.set(new Uint8Array(winBuf), head.byteLength);
+              appendBuffer = merged.buffer;
+              nextOffset = windowStart + winBuf.byteLength;
+              startTime = prev.timeMs / 1000;
+              resolved = true;
+            }
+          }
+          if (!resolved) {
+            // Some files use very long clusters (tens of seconds). Look just
+            // past the window for the next cluster and start there if it is
+            // close enough; otherwise the iframe handles this seek.
+            let nextCluster = clusters[0] || null;
+            let nextBuf = winBuf;
+            let nextBase = windowStart;
+            if (!nextCluster && windowEnd + 1 < stream.estimatedTotal) {
+              const fwdStart = windowEnd + 1;
+              const fwdEnd = Math.min(stream.estimatedTotal - 1, fwdStart + 65535);
+              const fwd = await fetchAudioRange(stream.url, fwdStart, fwdEnd, ctrl.signal);
+              if (stream.aborted || seq !== audioLoadSeq) return;
+              nextCluster =
+                findWebmClusters(fwd.buffer, fwdStart).find((c) => c.timeMs !== null) || null;
+              nextBuf = fwd.buffer;
+              nextBase = fwdStart;
+            }
+            if (nextCluster && nextCluster.timeMs <= targetMs + 4000) {
+              appendBuffer = nextBuf.slice(nextCluster.offset - nextBase);
+              nextOffset = nextBase + nextBuf.byteLength;
+              startTime = nextCluster.timeMs / 1000;
+              resolved = true;
+            }
+          }
+          if (!resolved) throw new Error("No seek cluster");
+        }
+      }
+    }
+
+    if (appendBuffer !== firstBuf && stream.initBytes) {
+      await appendAudioBuffer(sb, stream.initBytes);
+    }
+    await appendAudioBuffer(sb, appendBuffer);
+    if (stream.aborted || seq !== audioLoadSeq) return;
+
+    stream.offset = nextOffset;
+    stream.started = true;
+    stream.startTime = startTime;
+    debugLog("started", {
+      startTime,
+      offset: stream.offset,
+      duration: stream.duration,
+      total: stream.total,
+      ranges: stream.sb.buffered.length,
+      range0: stream.sb.buffered.length
+        ? [stream.sb.buffered.start(0), stream.sb.buffered.end(0)]
+        : null,
+    });
+    ytReady = false;
+    loadStartedAt = Date.now();
+    lastProgressAdvanceAt = Date.now();
+    if (stream.duration > 0) ytDuration = stream.duration;
+    if (startTime > 0.05) {
+      try {
+        a.currentTime = Math.min(stream.duration || startTime, startTime);
+      } catch {}
+    }
+    if (resumeAt > startTime + 0.5) {
+      try {
+        a.currentTime = Math.min(stream.duration || resumeAt, resumeAt);
+      } catch {}
+    }
+    syncSpotifyVolumeToYt(true);
+    if (ytPlaying) {
+      void a.play().catch(() => {});
+    }
+    void pumpAudioChunks(stream, seq);
+  }
+
+  function seekChunkedAudio(targetSec) {
+    const stream = audioStream;
+    if (!stream || playbackMode !== "audio" || !audioEl) return false;
+    if (stream.sb?.buffered.length) {
+      for (let i = 0; i < stream.sb.buffered.length; i++) {
+        if (
+          targetSec >= stream.sb.buffered.start(i) - 0.15 &&
+          targetSec <= stream.sb.buffered.end(i) - 0.05
+        ) {
+          try {
+            audioEl.currentTime = targetSec;
+          } catch {}
+          return true;
+        }
+      }
+    }
+    // Scrubbing fires many times; only restart the stream once the user
+    // releases the progress bar.
+    if (isSeeking) return true;
+    if (!stream.info) return false;
+    const seq = ++audioLoadSeq;
+    seekLockUntil = Date.now() + 6500;
+    lastProgressAdvanceAt = Date.now();
+    void startChunkedAudio(stream.info, targetSec, seq).catch((error) => {
+      if (seq !== audioLoadSeq || !activeSession) return;
+      failAudioStream(error?.message === "No seek cluster" ? "No seek cluster" : "Seek failed");
+    });
+    return true;
+  }
+
 
   function ensureAudioEl() {
     if (audioEl) return audioEl;
@@ -2302,7 +2874,7 @@
         ytDuration = a.duration;
         if (!isSeeking) updateProgressUi();
       }
-      if (pendingStartSec > 0) {
+      if (!audioStream && pendingStartSec > 0) {
         const jump = Math.min(a.duration || pendingStartSec, pendingStartSec);
         pendingStartSec = 0;
         seekLockUntil = Date.now() + 700;
@@ -2359,18 +2931,13 @@
 
     a.addEventListener("ended", () => {
       if (playbackMode !== "audio" || !activeSession) return;
+      debugLog("audio ended event", { t: a.currentTime, dur: a.duration });
       handlePlaybackEnded();
     });
 
     a.addEventListener("error", () => {
       if (playbackMode !== "audio" || !activeSession) return;
-      directAudioCooldownUntil = Date.now() + 3 * 60 * 1000;
-      const cand = activeSession.candidates?.[activeSession.candIndex];
-      if (cand) {
-        loadNoCookieIframe(cand, Math.floor(ytCurrentTime || pendingStartSec || 0));
-      } else {
-        switchCandidate(1);
-      }
+      failAudioStream("Audio element error");
     });
 
     document.body.appendChild(a);
@@ -2379,6 +2946,7 @@
   }
 
   function loadNoCookieIframe(cand, startOverride = null) {
+    debugLog("iframe fallback", { videoId: cand?.videoId, startOverride });
     const mirrors = ensurePlaybarMirrors();
     const host = ensureYtHost();
     teardownEngines();
@@ -2457,6 +3025,7 @@
     const mirrors = ensurePlaybarMirrors();
     const mySeq = ++audioLoadSeq;
     clearPlaybackTimers();
+    resetAudioStream();
     if (ytFrame) {
       ytFrame.remove();
       ytFrame = null;
@@ -2494,19 +3063,40 @@
     }
     refreshRowActiveStates();
 
-    // Start the muted iframe right away if the direct-audio lookup is slow, so
-    // playback never waits seconds on a sluggish Invidious instance. If clean
-    // audio resolves first, it wins and the iframe is never created.
-    audioResolveTimer = setTimeout(() => {
+    // Start the muted iframe if the stream lookup is genuinely slow, so
+    // playback never waits forever on a sluggish instance. If the chunked
+    // engine resolves first, it wins and the iframe is never created.
+    let resolveSettled = false;
+    let resolveWaits = 0;
+    audioResolveTimer = setTimeout(function onResolveTimeout() {
       audioResolveTimer = null;
       if (mySeq !== audioLoadSeq || !activeSession) return;
       if (activeSession.candidates?.[activeSession.candIndex]?.videoId !== cand.videoId) return;
+      if (audioStream && !audioStream.started) {
+        // The lookup succeeded; give the first chunk one more short window,
+        // then fall back instead of leaving the user in silence.
+        if (!audioStream.waitedOnce) {
+          audioStream.waitedOnce = true;
+          audioResolveTimer = setTimeout(onResolveTimeout, 3000);
+          return;
+        }
+        failAudioStream("Audio stream startup timed out");
+        return;
+      }
+      // The instance lookup itself can be slow (rate limiting). A few short
+      // extensions beat dropping straight to the ad-prone iframe.
+      if (!resolveSettled && !hasActiveEngine() && resolveWaits < 2) {
+        resolveWaits++;
+        audioResolveTimer = setTimeout(onResolveTimeout, 3000);
+        return;
+      }
       if (hasActiveEngine()) return;
       loadNoCookieIframe(cand, startAt);
-    }, 1600);
+    }, 3500);
 
     void resolveDirectAudioStream(cand.videoId)
       .then((streamInfo) => {
+        resolveSettled = true;
         if (mySeq !== audioLoadSeq || !activeSession) return;
         if (activeSession.candidates?.[activeSession.candIndex]?.videoId !== cand.videoId) return;
         if (ytFrame) return; // Iframe fallback already took over
@@ -2520,22 +3110,18 @@
 
         currentLoudnessDb = streamInfo.loudnessDb;
         if (streamInfo.duration > 0) ytDuration = streamInfo.duration;
-        pendingStartSec = startAt;
+        playbackMode = "audio";
         loadStartedAt = Date.now();
         lastProgressAdvanceAt = Date.now();
-
-        const a = ensureAudioEl();
-        playbackMode = "audio";
-        syncSpotifyVolumeToYt(true);
-        a.src = streamInfo.url;
         volumeSyncTimer = setInterval(() => syncSpotifyVolumeToYt(false), 250);
         startProgressWatchdog();
 
-        if (ytPlaying) {
-          void a.play().catch(() => {
-            // Wait for canplay or fall back cleanly on watchdog/error
-          });
-        }
+        void startChunkedAudio(streamInfo, startAt, mySeq).catch((error) => {
+          if (mySeq !== audioLoadSeq || !activeSession) return;
+          failAudioStream(
+            error?.message === "No seek cluster" ? "No seek cluster" : "Chunked audio failed"
+          );
+        });
       })
       .catch(() => {
         if (mySeq !== audioLoadSeq || !activeSession || ytFrame) return;
@@ -3940,6 +4526,7 @@
     attachDomListeners();
     registerContextMenu();
     attachPlayerAndRouteSync();
+    loadDirectAudioCache();
     void restoreLastSessionOnStartup();
     console.log(`[play-unavailable] v${VERSION} loaded`);
   }
