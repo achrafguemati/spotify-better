@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.11.3";
+  const VERSION = "1.11.4";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -3299,6 +3299,65 @@
     }
   }
 
+  // Spotify builds the Next hover card from its playable queue, so it names the
+  // next *available* track even when Play Unavailable is about to play an
+  // unavailable one. Resolve the item a click would really start.
+  function contextStepItem(delta) {
+    if (activeSession?.contextUri && typeof activeSession.index === "number") {
+      const ctx = contextTrackCache.get(normalizeContextUri(activeSession.contextUri));
+      if (!ctx?.items?.length) return null;
+      const pos = resolveCurrentPosition(ctx.items, activeSession.meta?.uri, activeSession.index);
+      if (pos < 0) return null;
+      return ctx.items[pos + delta] || null;
+    }
+    const d = Spicetify?.Player?.data;
+    if (!d?.item?.uri || !d?.context?.uri || d.shuffle) return null;
+    const ctx = contextTrackCache.get(normalizeContextUri(d.context.uri));
+    if (!ctx?.items?.length) return null;
+    const prefIdx =
+      typeof d.index?.itemIndex === "number"
+        ? d.index.itemIndex
+        : lastNativeTrack?.uri === d.item.uri
+        ? lastNativeTrack.index
+        : null;
+    const pos = resolveCurrentPosition(ctx.items, d.item.uri, prefIdx);
+    if (pos < 0) return null;
+    return ctx.items[pos + delta] || null;
+  }
+
+  function coverUrlFor(cover) {
+    if (!cover) return "";
+    if (cover.startsWith("spotify:image:")) {
+      return `https://i.scdn.co/image/${cover.slice("spotify:image:".length)}`;
+    }
+    return cover;
+  }
+
+  function patchSkipHoverCard(root) {
+    const btn = root?._tippy?.reference;
+    if (!btn?.matches?.('[data-testid="control-button-skip-forward"]')) return;
+    const tip = root.querySelector(".main-contextMenu-tippy");
+    if (!tip) return;
+    const target = contextStepItem(1);
+    if (!target || !isTrackUri(target.uri) || !isItemUnplayable(target)) return;
+
+    const spans = tip.querySelectorAll('span[data-encore-id="text"]');
+    const titleEl = spans[1];
+    const artistEl = spans[2];
+    if (!titleEl || !artistEl) return;
+    const artists = Array.isArray(target.artists)
+      ? target.artists.join(", ")
+      : String(target.artists || "");
+    const title = target.name || "";
+    const artistText = `\u00a0•\u00a0${artists}`;
+    if (titleEl.textContent === title && artistEl.textContent === artistText) return;
+    titleEl.textContent = title;
+    artistEl.textContent = artistText;
+    const img = tip.querySelector("img");
+    const cover = coverUrlFor(target.cover);
+    if (img && cover) img.src = cover;
+  }
+
   function attachDomListeners() {
     injectStyles();
 
@@ -3310,7 +3369,7 @@
       const ctxUri = d?.context?.uri;
       if (!curUri || !ctxUri) return false;
 
-      const ctx = contextTrackCache.get(ctxUri);
+      const ctx = contextTrackCache.get(normalizeContextUri(ctxUri));
       if (!ctx?.items?.length) return false;
 
       const prefIdx =
@@ -3614,6 +3673,39 @@
     });
     document.addEventListener("scroll", scheduleScan, true);
     scanVisibleRows();
+
+    // Tippy creates a fresh hover card on every hover and React fills it in
+    // shortly after it is attached, so watch each card until it is removed.
+    const watchedHoverCards = new WeakSet();
+    const watchHoverCard = (root) => {
+      if (watchedHoverCards.has(root)) return;
+      watchedHoverCards.add(root);
+      const run = () => {
+        if (!root.isConnected) return false;
+        try {
+          patchSkipHoverCard(root);
+        } catch {}
+        return true;
+      };
+      run();
+      const inner = new MutationObserver(() => {
+        if (!run()) inner.disconnect();
+      });
+      inner.observe(root, { childList: true, subtree: true, characterData: true });
+    };
+    const hoverCardObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const node of m.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          if (node.matches?.("[data-tippy-root]")) {
+            watchHoverCard(node);
+            continue;
+          }
+          node.querySelectorAll?.("[data-tippy-root]").forEach(watchHoverCard);
+        }
+      }
+    });
+    hoverCardObserver.observe(document.body, { childList: true, subtree: true });
 
     // React can re-render the action bar after our scan and discard the
     // data-pu-* state, leaving the Play button visually stale. A cheap pass
