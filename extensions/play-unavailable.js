@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.11.2";
+  const VERSION = "1.11.3";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -152,6 +152,14 @@
   let audioResolveTimer = null;
   let isSeeking = false;
   let isMutatingDom = false;
+
+  // Both the entity action bar and the sticky top bar render the same
+  // .main-playButton-PlayButton wrapper. Spotify disables both when a context's
+  // first track is unavailable, so both need the Play Unavailable hook.
+  const CONTEXT_PLAY_WRAP_SELECTOR =
+    'main [data-testid="action-bar-row"] .main-playButton-PlayButton, header[data-testid="topbar"] .main-playButton-PlayButton';
+  const CONTEXT_PLAY_BUTTON_SELECTOR =
+    'main [data-testid="action-bar-row"] .main-playButton-PlayButton button, header[data-testid="topbar"] .main-playButton-PlayButton button';
 
   function notify(msg, isError = false) {
     try {
@@ -335,14 +343,15 @@
 
       /* Context Play button: show a real Play/Pause control for fully-unavailable albums/playlists.
          The icon is absolutely centred so it cannot be pushed out of the 56px button by the
-         native icon wrapper, and it is forced black to match Spotify's bright-accent buttons. */
-      main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"] button {
+         native icon wrapper, and it is forced black to match Spotify's bright-accent buttons.
+         The same wrapper is reused by the sticky top bar that appears while scrolling. */
+      :is(main [data-testid="action-bar-row"], header[data-testid="topbar"]) .main-playButton-PlayButton[data-pu-action-play="true"] button {
         position: relative;
       }
-      main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"] button svg {
+      :is(main [data-testid="action-bar-row"], header[data-testid="topbar"]) .main-playButton-PlayButton[data-pu-action-play="true"] button svg {
         display: none !important;
       }
-      main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"] button::after {
+      :is(main [data-testid="action-bar-row"], header[data-testid="topbar"]) .main-playButton-PlayButton[data-pu-action-play="true"] button::after {
         content: "";
         position: absolute;
         inset: 0;
@@ -354,7 +363,7 @@
         -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z'/%3E%3C/svg%3E") no-repeat center / contain;
         mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z'/%3E%3C/svg%3E") no-repeat center / contain;
       }
-      main [data-testid="action-bar-row"] .main-playButton-PlayButton[data-pu-action-play="true"][data-pu-action-playing="true"] button::after {
+      :is(main [data-testid="action-bar-row"], header[data-testid="topbar"]) .main-playButton-PlayButton[data-pu-action-play="true"][data-pu-action-playing="true"] button::after {
         -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z'/%3E%3C/svg%3E") no-repeat center / contain;
         mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.7 1a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7H2.7zm8 0a.7.7 0 0 0-.7.7v12.6a.7.7 0 0 0 .7.7h2.6a.7.7 0 0 0 .7-.7V1.7a.7.7 0 0 0-.7-.7h-2.6z'/%3E%3C/svg%3E") no-repeat center / contain;
       }
@@ -1560,8 +1569,8 @@
   }
 
   function refreshActionBarPlayState() {
-    const wrap = document.querySelector('main [data-testid="action-bar-row"] .main-playButton-PlayButton');
-    if (!wrap) return;
+    const wraps = document.querySelectorAll(CONTEXT_PLAY_WRAP_SELECTOR);
+    if (!wraps.length) return;
     const ctxUri = getRouteContextUri();
     const first = ctxUri ? ensureActionBarContext(ctxUri) : undefined;
     const sessionSameCtx = Boolean(activeSession && ctxUri && activeSession.contextUri === ctxUri);
@@ -1573,38 +1582,43 @@
       needsExtension =
         rows.length > 0 && Array.from(rows).every((r) => r.dataset.puUnplayable === "true");
     }
-    if (!needsExtension && !sessionSameCtx) {
-      const btn = wrap.querySelector("button");
-      if (btn && wrap.dataset.puWasDisabled === "true") btn.disabled = true;
-      delete wrap.dataset.puWasDisabled;
-      delete wrap.dataset.puActionPlay;
-      delete wrap.dataset.puActionPlaying;
-      return;
-    }
-    wrap.dataset.puActionPlay = "true";
+
     const pd = Spicetify?.Player?.data;
     const nativeSameCtx = Boolean(ctxUri && pd?.context?.uri === ctxUri && pd?.item?.uri);
     const nativeSamePlaying = nativeSameCtx && pd?.isPaused === false;
-    if ((sessionSameCtx && ytPlaying) || nativeSamePlaying) wrap.dataset.puActionPlaying = "true";
-    else delete wrap.dataset.puActionPlaying;
-
-    const btn = wrap.querySelector("button");
-    if (!btn) return;
-    // Spotify renders a lock for fully-unavailable contexts and marks the
-    // control disabled, which suppresses clicks. Re-enable it so the context
-    // Play button can hand off to Play Unavailable.
-    if (btn.disabled) {
-      wrap.dataset.puWasDisabled = "true";
-      btn.disabled = false;
-    }
-    btn.removeAttribute("aria-disabled");
     const isPlayingNow = (sessionSameCtx && ytPlaying) || nativeSamePlaying;
-    btn.setAttribute(
-      "title",
-      isPlayingNow
-        ? "Pause"
-        : `Play ${(nativeSameCtx && pd?.item?.name) || first?.name || "unavailable track"}`
-    );
+
+    for (const wrap of wraps) {
+      if (!needsExtension && !sessionSameCtx) {
+        const staleBtn = wrap.querySelector("button");
+        if (staleBtn && wrap.dataset.puWasDisabled === "true") staleBtn.disabled = true;
+        delete wrap.dataset.puWasDisabled;
+        delete wrap.dataset.puActionPlay;
+        delete wrap.dataset.puActionPlaying;
+        continue;
+      }
+
+      wrap.dataset.puActionPlay = "true";
+      if (isPlayingNow) wrap.dataset.puActionPlaying = "true";
+      else delete wrap.dataset.puActionPlaying;
+
+      const btn = wrap.querySelector("button");
+      if (!btn) continue;
+      // Spotify renders a lock for fully-unavailable contexts and marks the
+      // control disabled, which suppresses clicks. Re-enable it so the context
+      // Play button can hand off to Play Unavailable.
+      if (btn.disabled) {
+        wrap.dataset.puWasDisabled = "true";
+        btn.disabled = false;
+      }
+      btn.removeAttribute("aria-disabled");
+      btn.setAttribute(
+        "title",
+        isPlayingNow
+          ? "Pause"
+          : `Play ${(nativeSameCtx && pd?.item?.name) || first?.name || "unavailable track"}`
+      );
+    }
   }
 
   function postYtCommand(func, args = []) {
@@ -3409,7 +3423,7 @@
           }
         }
 
-        const actionPlay = e.target?.closest?.('main [data-testid="action-bar-row"] .main-playButton-PlayButton button');
+        const actionPlay = e.target?.closest?.(CONTEXT_PLAY_BUTTON_SELECTOR);
         if (actionPlay) {
           lastManualActionAt = Date.now();
 
