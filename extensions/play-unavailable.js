@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.11.5";
+  const VERSION = "1.16.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -17,6 +17,17 @@
   const AUDIO_SEEK_WINDOW = 96 * 1024;
   const AUDIO_BUFFER_AHEAD_SEC = 45;
   const STORAGE_DIRECT_AUDIO = "pu:directAudio:v1";
+  const STORAGE_LOUDNESS = "pu:loudness:v1";
+  const STORAGE_INVIDIOUS = "pu:invidious:v1";
+  const INVIDIOUS_DISCOVERY_TTL = 6 * 60 * 60 * 1000;
+  // Loudness normalisation. Tracks are measured with a BS.1770-style
+  // K-weighting filter and pulled towards a Spotify-like -14 LUFS. The meter
+  // reads a downmixed signal, which sits ~3 dB below the stereo sum the LUFS
+  // standard uses, so the internal target is -17 dBFS on that meter.
+  const NORMALIZE_TARGET_DB = -17;
+  const NORMALIZE_MAX_BOOST_DB = 6;
+  const NORMALIZE_MAX_CUT_DB = -9;
+  const LOUDNESS_BLOCK_MS = 120;
   const AD_MAX_WAIT_MS = 5 * 60 * 1000;
   const UNCONFIRMED_MAX_MS = 180 * 1000;
   const TRACK_DEFS = ["getTrack", "queryTrack", "fetchTrack", "track"];
@@ -26,9 +37,33 @@
     "https://api.piped.private.coffee",
     "https://pipedapi.ducks.party",
   ];
+  // Only public instance that currently serves the API with CORS. It is a
+  // fallback tier: Piped answers first, this host only when Piped is empty.
   const INVIDIOUS_INSTANCES = [
     "https://yt.chocolatemoo53.com",
   ];
+  // A provider that just failed is skipped for a while instead of costing every
+  // search another timeout. Its results were empty anyway, so skipping it does
+  // not change which video wins.
+  const PROVIDER_REST_MS = 5 * 60 * 1000;
+  const PROVIDER_REST_SHORT_MS = 60 * 1000;
+  const providerRest = new Map();
+  const INVIDIOUS_REST_MS = 60 * 1000;
+  const invidiousRest = new Map();
+  const invidiousOkAt = new Map();
+  // Consecutive failures per host. A dead host used to be retried every minute
+  // and cost every play a three second timeout; the count lets the rest grow
+  // (60 s, 3 min, 9 min, capped at 30 min) and collapse back to zero on the
+  // first success.
+  const invidiousFailCount = new Map();
+
+  // The official Spacetoon channel's auto-generated "Songs" playlist. The
+  // search providers often hide these uploads (geo/region dependent), yet they
+  // are the reference version of a Spacetoon theme. The list rarely changes,
+  // so it is fetched once and cached for a day.
+  const SPACETOON_CHANNEL_ID = "UCuQKih3Ac3NABADQKQdeV6A";
+  const SPACETOON_SONGS_PLAYLIST = "PLbwI0LE0f2MGGf4-6FKuKXBCpvceLNjV8";
+  const SPACETOON_CATALOG_TTL = 24 * 60 * 60 * 1000;
 
   const POSITIVE_MARKERS = [
     "official audio",
@@ -57,6 +92,7 @@
     "reverb",
     "sped up",
     "8d audio",
+    "8d",
     "reaction",
     "review",
     "tutorial",
@@ -71,8 +107,6 @@
     "best of",
     "album complet",
     "full album",
-    "live",
-    "en live",
     "concert",
     "festival",
     "extrait",
@@ -83,6 +117,137 @@
     "shorts",
     "#shorts",
   ];
+
+  // Uploads that are not the song itself: scenes, sketches, nostalgia
+  // montages, TV-schedule clips, interviews, etc. These must never win over
+  // an actual song upload.
+  const CLIP_MARKERS = [
+    "ذكريات",
+    "سكيتش",
+    "كشف",
+    "تحولات",
+    "مشهد",
+    "مشاهد",
+    "مقطع",
+    "مقاطع",
+    "لقطات",
+    "حلقه",
+    "حلقة",
+    "حلقات",
+    "الحلقه",
+    "الحلقة",
+    "برنامج",
+    "لقاء",
+    "كواليس",
+    "اعلان",
+    "إعلان",
+    "تيزر",
+    "فاصل",
+    "مواعيد",
+    "تشاهدون",
+    "تحدي",
+    "مقتطف",
+    "مدبلج",
+    "ميدلي",
+    "medley",
+    // Scene/moment cuts, recaps and re-encoded audio are not the song itself.
+    "لحظة",
+    "ملخص",
+    "slowed",
+    "reverb",
+    "8d",
+    "nightcore",
+    "cover",
+    "راب",
+    "dance mix",
+    "ريمكس",
+    "remix",
+    "challenge",
+    "compilation",
+    "بدون موسيقي",
+    "بدون موسيقى",
+    "كاريوكي",
+    "karaoke",
+    "مسرعه",
+    "مسرعة",
+    "بطيئه",
+    "بطيئة",
+  ];
+
+  // Words that signal a real song/theme upload.
+  const SONG_MARKERS = [
+    "اغنيه",
+    "اغنية",
+    "أغنية",
+    "شاره",
+    "شارة",
+    "مقدمه",
+    "مقدمة",
+    "opening",
+    "intro",
+    "official audio",
+    "official video",
+    "official lyric",
+    "lyrics",
+    "كلمات",
+    "vevo",
+    "topic",
+    "song",
+  ];
+
+  // Different instalments of the same franchise are different songs.
+  const SEQUEL_MARKERS = [
+    "زد",
+    "كاي",
+    "z",
+    "kai",
+    "سوبر",
+    "super",
+    "gt",
+    "شيبودن",
+    "shippuden",
+    "الموسم",
+    "موسم",
+    "season",
+    "بروثيرود",
+    "brotherhood",
+    "جديد",
+    "جديده",
+    "new",
+  ];
+
+  // Words that decorate a song title but do not change which song it is.
+  const DECORATION_WORDS = new Set(
+    [
+      "شاره", "بدايه", "نهايه", "اغنيه", "مع", "الكلمات", "كلمات", "بدون",
+      "موسيقي", "official", "audio", "video", "lyrics", "lyric", "clip",
+      "opening", "intro", "ending", "ost", "hd", "hq", "4k", "remaster",
+      "remastered", "version", "clean", "explicit", "سبيس", "تون", "سبيستون",
+      "spacetoon", "كرتون", "انمي", "anime", "tv", "full", "song", "track",
+      "topic", "vevo", "music", "قناه", "channel", "حفله", "live", "لايف",
+      "concert", "من", "في", "علي", "الي", "و", "the", "a", "of", "and",
+      "feat", "ft", "with", "اصلي", "اصليه", "رسمي", "رسميه", "كامل", "كامله",
+      "قديم", "قديمه", "جديد", "جديده", "new",
+    ].map((w) => normalizeText(w))
+  );
+
+  function stemWord(word) {
+    let s = String(word || "");
+    if (s.length > 3 && s.startsWith("ال")) s = s.slice(2);
+    if (s.length > 4 && s.endsWith("ات")) s = s.slice(0, -2);
+    if (s.length > 3 && s.endsWith("ه")) s = s.slice(0, -1);
+    return s;
+  }
+
+  // Title matching only folds the plural/singular difference. The definite
+  // article stays significant here, otherwise "محقق كونان" would start
+  // matching "المحقق كونان" and could promote a lyrics montage.
+  function pluralStem(word) {
+    let s = String(word || "");
+    if (s.length > 4 && s.endsWith("ات")) s = s.slice(0, -2);
+    if (s.length > 3 && s.endsWith("ه")) s = s.slice(0, -1);
+    return s;
+  }
 
   const ICON_PLAY_SVG =
     '<svg role="img" aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M3 1.713a.7.7 0 0 1 1.05-.607l10.89 6.288a.7.7 0 0 1 0 1.212L4.05 14.894A.7.7 0 0 1 3 14.288z"></path></svg>';
@@ -112,9 +277,26 @@
   let barMirrors = null;
   let playbackMode = "none"; // "none" | "audio" | "iframe"
   let audioEl = null;
+// A CORS-enabled element is needed for the Web Audio meter, but a direct
+// googlevideo URL refuses to load when CORS is requested. The two cases need
+// separate elements: a media element that has fed a Web Audio graph can never
+// play a non-CORS source afterwards.
+let audioElCors = true;
   let audioStream = null;
   let audioLoadSeq = 0;
+  let audioEngineMode = "none"; // "native" | "mse"
+  // True while the native element is playing a URL restored from an earlier
+  // run. Those are the most likely to stall, so they get a short leash.
+  let nativeStreamRestored = false;
+  let audioGraph = null;
+  let audioGraphFailed = false;
+  let audioGraphSilentSince = 0;
+  let loudnessMeter = null;
+  let loudnessTimer = null;
+  let loudnessGainDb = 0;
   let currentLoudnessDb = null;
+  const streamRetryStage = new Map();
+  const loudnessCache = new Map();
   let adShieldMuted = false;
   let adShieldTimer = null;
   let adPlaying = false;
@@ -176,8 +358,22 @@
     }
   }
 
+  let debugEnabled = null;
+  function debugOn() {
+    if (debugEnabled !== null) return debugEnabled;
+    debugEnabled = Boolean(window.__PU_DEBUG);
+    if (!debugEnabled) {
+      try {
+        debugEnabled = localStorage.getItem("pu:debug") === "1";
+      } catch {
+        debugEnabled = false;
+      }
+    }
+    return debugEnabled;
+  }
+
   function debugLog(...args) {
-    if (!window.__PU_DEBUG) return;
+    if (!debugOn()) return;
     console.log(
       "[pu-debug]",
       ...args.map((a) => {
@@ -189,6 +385,23 @@
         }
       })
     );
+  }
+
+  // Lightweight startup timeline. Only active while debugging so the normal
+  // path pays nothing for it.
+  let playTimeline = null;
+  function playMark(name) {
+    if (!debugOn() || !playTimeline) return;
+    playTimeline.marks.push([name, Math.round(performance.now() - playTimeline.t0)]);
+  }
+  function playTimelineStart() {
+    if (!debugOn()) return;
+    playTimeline = { t0: performance.now(), marks: [] };
+  }
+  function playTimelineDump() {
+    if (!playTimeline) return;
+    debugLog("timeline", playTimeline.marks);
+    playTimeline = null;
   }
 
   function isTrackUri(uri) {
@@ -208,18 +421,53 @@
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase()
+      // Fold Arabic so hamza/alef/ya/ta-marbuta variants compare equal.
+      .replace(/[\u064B-\u065F\u0670]/g, "")
+      .replace(/\u0640/g, "")
+      .replace(/[أإآٱ]/g, "ا")
+      .replace(/ى/g, "ي")
+      .replace(/ة/g, "ه")
+      .replace(/ؤ/g, "و")
+      .replace(/ئ/g, "ي")
+      .replace(/ء/g, "")
       .replace(/[\[\(][^\]\)]*(?:feat|ft|with|official|audio|video|remaster|version|clean|explicit)[^\]\)]*[\]\)]/gi, " ")
       .replace(/[^a-z0-9\u0600-\u06ff\u0400-\u04ff]+/gi, " ")
       .replace(/\s+/g, " ")
+      // Transliterations of foreign titles vary ("وان بيس" / "ون بيس"). Fold
+      // the standalone token only, so normal words are untouched.
+      .replace(/(^|\s)وان(?=\s|$)/g, "$1ون")
       .trim();
   }
 
   function cleanTitleForQuery(title) {
     return String(title || "")
+      // Drop a leading "(Live)" / "[Live]" marker so the title/search uses the
+      // bare song name, e.g. "(Live) داي الشجاع" -> "داي الشجاع".
+      .replace(/^\s*[\[\(]\s*(?:live|لايف|حفلة|حفله|حفل|concert)(?:\s+(?:version|edit|recording|session))?\s*[\]\)]\s*/i, "")
       .replace(/\s*[\[\(](?:feat\.?|ft\.?|with)\s+[^\]\)]+[\]\)]/gi, "")
       .replace(/\s+-\s+(?:remaster(?:ed)?|single version|album version|explicit|clean).*$/i, "")
       .replace(/\s+/g, " ")
       .trim();
+  }
+
+  // YouTube often uploads a theme under its singular name while Spotify uses
+  // the plural: "حكايات فرحان" on Spotify, "حكاية فرحان" on YouTube.
+  function singularizeArabicTitle(title) {
+    return String(title || "").replace(/([\u0600-\u06FF]{3,})ات(?=\s|$)/g, "$1ة");
+  }
+
+  // The candidate title names the same work even when one side uses a plural
+  // or another Arabic inflection. Extra words are handled separately by the
+  // theme cleanliness check.
+  function titleMatchesTarget(title, target) {
+    const t = normalizeText(title);
+    const g = normalizeText(target);
+    if (!g) return false;
+    if (t === g || t.startsWith(g + " ") || t.endsWith(" " + g)) return true;
+    const targetWords = g.split(" ").filter((w) => w.length >= 2);
+    if (!targetWords.length) return false;
+    const stems = new Set(t.split(" ").filter(Boolean).map(pluralStem));
+    return targetWords.every((w) => stems.has(pluralStem(w)));
   }
 
   function formatSeconds(sec) {
@@ -865,7 +1113,16 @@
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(url, { signal: ctrl.signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const error = new Error(`HTTP ${res.status}`);
+        // Callers use `status` to tell "the host answered" from "the host is
+        // dead"; a 5xx for one video does not mean the instance is broken.
+        error.status = res.status;
+        try {
+          error.payload = (await res.text()).slice(0, 300);
+        } catch {}
+        throw error;
+      }
       return await res.json();
     } finally {
       clearTimeout(timer);
@@ -879,16 +1136,18 @@
     );
     const items = Array.isArray(data?.items) ? data.items : [];
     return items
-      .map((it) => {
+      .map((it, rank) => {
         const videoId = extractYouTubeId(it.url);
         if (!videoId) return null;
         return {
           videoId,
           title: it.title || "",
           channel: it.uploaderName || "",
+          channelId: parseChannelId(it.uploaderUrl),
           verified: Boolean(it.uploaderVerified),
           duration: Number(it.duration) || 0,
           views: Number(it.views) || 0,
+          rank,
         };
       })
       .filter(Boolean);
@@ -901,19 +1160,756 @@
     );
     const items = Array.isArray(data) ? data : [];
     return items
-      .map((it) => {
+      .map((it, rank) => {
         const videoId = extractYouTubeId(it.videoId);
         if (!videoId) return null;
         return {
           videoId,
           title: it.title || "",
           channel: it.author || "",
+          channelId: it.authorId || "",
           verified: Boolean(it.authorVerified),
           duration: Number(it.lengthSeconds) || 0,
           views: Number(it.viewCount) || 0,
+          rank,
         };
       })
       .filter(Boolean);
+  }
+
+  // The official Spacetoon channel keeps every theme in one auto-generated
+  // "Songs" playlist. Fetching it once is the only reliable way to reach the
+  // uploads that search providers drop ("ون بيس", "أدغال الديجيتال", "ريمي").
+  let spacetoonCatalog = null;
+  let spacetoonCatalogAt = 0;
+  let spacetoonCatalogPromise = null;
+
+  async function loadSpacetoonCatalog() {
+    const fresh = spacetoonCatalog && Date.now() - spacetoonCatalogAt < SPACETOON_CATALOG_TTL;
+    if (fresh) return spacetoonCatalog;
+    if (spacetoonCatalogPromise) return spacetoonCatalogPromise;
+
+    spacetoonCatalogPromise = (async () => {
+      const cached = await idbGetValue("spacSongs:v1").catch(() => null);
+      if (
+        Array.isArray(cached?.items) &&
+        cached.items.length &&
+        Date.now() - (Number(cached.at) || 0) < SPACETOON_CATALOG_TTL
+      ) {
+        spacetoonCatalog = cached.items;
+        spacetoonCatalogAt = Number(cached.at) || 0;
+        return spacetoonCatalog;
+      }
+      const reads = INVIDIOUS_INSTANCES.map(async (base) => {
+        const data = await fetchJsonWithTimeout(
+          `${base}/api/v1/playlists/${SPACETOON_SONGS_PLAYLIST}?fields=title,videos`,
+          8000
+        );
+        const videos = Array.isArray(data?.videos) ? data.videos : [];
+        const items = videos
+          .filter((video) => video?.videoId && video.type !== "playlist")
+          .map((video, index) => ({
+            videoId: extractYouTubeId(video.videoId),
+            title: video.title || "",
+            channel: video.author || "Spacetoon",
+            channelId: parseChannelId(video.authorId) || SPACETOON_CHANNEL_ID,
+            verified: true,
+            duration: Number(video.lengthSeconds) || 0,
+            views: 0,
+            rank: 200 + index,
+            catalog: true,
+          }))
+          .filter((video) => video.videoId);
+        if (!items.length) throw new Error("Empty Spacetoon catalog");
+        return items;
+      });
+      const items = await Promise.any(reads);
+      spacetoonCatalog = items;
+      spacetoonCatalogAt = Date.now();
+      idbSetValue("spacSongs:v1", { items, at: spacetoonCatalogAt });
+      return items;
+    })().finally(() => {
+      spacetoonCatalogPromise = null;
+    });
+    return await spacetoonCatalogPromise;
+  }
+
+  // Playlist entries carry no view count, and Invidious' video endpoint is too
+  // slow for startup. This public counter answers in ~100 ms and picks the most
+  // watched official upload among several parts of the same show.
+  const viewCountCache = new Map();
+  const VIEW_COUNT_TTL = 6 * 60 * 60 * 1000;
+
+  async function fetchVideoViewCount(videoId) {
+    if (!videoId) return 0;
+    const cached = viewCountCache.get(videoId);
+    if (cached && Date.now() - cached.at < VIEW_COUNT_TTL) return cached.views;
+    try {
+      const data = await fetchJsonWithTimeout(
+        `https://returnyoutubedislikeapi.com/votes?videoId=${encodeURIComponent(videoId)}`,
+        2200
+      );
+      const views = Number(data?.viewCount);
+      if (!Number.isFinite(views) || views < 0) throw new Error("No view count");
+      viewCountCache.set(videoId, { views, at: Date.now() });
+      return views;
+    } catch {
+      viewCountCache.set(videoId, { views: 0, at: Date.now() - VIEW_COUNT_TTL / 2 });
+      return 0;
+    }
+  }
+
+  // A channel name alone can be faked. Subscriber counts (cached) separate a
+  // real artist profile from a throwaway look-alike account.
+  const channelSubsCache = new Map();
+  const CHANNEL_SUBS_TTL = 6 * 60 * 60 * 1000;
+
+  function parseChannelId(raw) {
+    const match = /UC[\w-]{20,}/.exec(String(raw || ""));
+    return match ? match[0] : "";
+  }
+
+  function extractChannelId(candidate) {
+    return candidate.channelId || parseChannelId(candidate.uploaderUrl || candidate.authorId || "");
+  }
+
+  async function fetchChannelSubs(channelId) {
+    if (!channelId) return null;
+    const cached = channelSubsCache.get(channelId);
+    if (cached && Date.now() - cached.at < CHANNEL_SUBS_TTL) return cached.value;
+    const reads = [
+      ...PIPED_INSTANCES.map(async (base) => {
+        const data = await fetchJsonWithTimeout(`${base}/channel/${channelId}`, 2000);
+        const subs = Number(data?.subscriberCount);
+        if (!(Number.isFinite(subs) && subs >= 0)) throw new Error("no subs");
+        return subs;
+      }),
+      ...INVIDIOUS_INSTANCES.map(async (base) => {
+        const data = await fetchJsonWithTimeout(`${base}/api/v1/channels/${channelId}`, 2000);
+        const subs = Number(data?.subCount);
+        if (!(Number.isFinite(subs) && subs >= 0)) throw new Error("no subs");
+        return subs;
+      }),
+    ];
+    try {
+      const subs = await Promise.any(reads);
+      channelSubsCache.set(channelId, { value: subs, at: Date.now() });
+      return subs;
+    } catch {
+      channelSubsCache.set(channelId, { value: null, at: Date.now() });
+      return null;
+    }
+  }
+
+  // Only artist-named channels need this, and only when YouTube has not already
+  // verified them. Cap the lookups so a search never waits on many channels.
+  async function attachChannelSubs(candidates, meta) {
+    if (isThemeTrack(meta)) return;
+    const ids = new Set();
+    for (const candidate of candidates) {
+      if (candidate.verified) continue;
+      if (!isArtistChannel(candidate, meta)) continue;
+      const channelId = extractChannelId(candidate);
+      if (channelId) ids.add(channelId);
+      if (ids.size >= 4) break;
+    }
+    if (!ids.size) return;
+    const values = new Map();
+    const lookup = Promise.all(
+      [...ids].map(async (channelId) => {
+        values.set(channelId, await fetchChannelSubs(channelId));
+      })
+    );
+    await Promise.race([lookup, new Promise((resolve) => setTimeout(resolve, 1200))]);
+    for (const candidate of candidates) {
+      const channelId = extractChannelId(candidate);
+      if (channelId && values.has(channelId)) candidate.channelSubs = values.get(channelId);
+    }
+  }
+
+  // Topic channels are generated by YouTube and verified channels are confirmed
+  // by it. Any other channel claiming the artist's name needs a real audience;
+  // a handful of subscribers is a look-alike and loses to the most-viewed song.
+  function channelLooksReal(candidate) {
+    const channel = normalizeText(candidate.channel || candidate.uploader || "");
+    if (/(?:^|\s)topic$/.test(channel)) return true;
+    if (candidate.verified) return true;
+    const subs = Number(candidate.channelSubs);
+    return Number.isFinite(subs) && subs >= 1000;
+  }
+
+  // "الجزء"/"الموسم" variants are different songs. For a base theme, use the
+  // first song in the search list, in YouTube order. This includes instalment
+  // uploads: whatever the list shows first is the version people mean. A
+  // specific instalment track keeps the normal scoring so that part wins.
+  const PART_MARKER_RE = /الجز|الموسم|موسم|season|part/i;
+  // "شارة النهاية" is a different song from "شارة البداية", yet normalisation
+  // drops both labels and leaves the show name, so the ending theme used to
+  // beat the real opening. Keep the two editions apart unless the Spotify
+  // title names the same one.
+  const ENDING_EDITION_RE = /(?:^|\s)(?:النهايه|نهايه|نهاية|النهاية|ending|end)(?:\s|$)/i;
+
+  function hasMismatchedEdition(title, targetTitle) {
+    const cand = normalizeText(title);
+    const target = normalizeText(targetTitle);
+    return ENDING_EDITION_RE.test(cand) && !ENDING_EDITION_RE.test(target);
+  }
+
+  function hasMarker(text, markers) {
+    for (const marker of markers) {
+      const norm = normalizeText(marker);
+      if (norm && text.includes(norm)) return true;
+    }
+    return false;
+  }
+
+  function isSongUpload(candidate) {
+    const title = normalizeText(candidate.title);
+    const channel = normalizeText(candidate.channel);
+    return (
+      hasMarker(title, SONG_MARKERS) ||
+      hasMarker(channel, SONG_MARKERS) ||
+      hasMarker(title, POSITIVE_MARKERS) ||
+      hasMarker(channel, POSITIVE_MARKERS)
+    );
+  }
+
+  function isClipUpload(candidate, targetTitle) {
+    const title = normalizeText(candidate.title);
+    const channel = normalizeText(candidate.channel);
+    for (const marker of CLIP_MARKERS) {
+      const norm = normalizeText(marker);
+      if (norm && !targetTitle.includes(norm) && (title.includes(norm) || channel.includes(norm))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A theme upload counts as the song itself when it is marked as a song
+  // (شارة/أغنية/opening…), comes from an official Spacetoon/Tarek channel, or
+  // carries theme wording in its title. Scene clips, recaps and interviews are
+  // not songs even when they name the show.
+  function isThemeSongUpload(candidate) {
+    return (
+      isSongUpload(candidate) ||
+      hasThemeContext(candidate.title) ||
+      isSpacetoonChannel(candidate) ||
+      isTarekChannel(candidate)
+    );
+  }
+
+  function isThemeTrack(meta) {
+    const artists = (meta.artists || []).map(normalizeText);
+    return artists.some((artist) =>
+      artist.includes("spacetoon") ||
+      artist.includes("سبيستون") ||
+      artist.includes("سبيس تون")
+    );
+  }
+
+  // Anime rap/cover channels title their uploads with the real show name, so
+  // title matching alone cannot tell them apart. For a theme track, a title or
+  // channel that combines "anime" with a cover/adaptation marker is not the
+  // real opening.
+  const THEME_COVER_MARKERS = new Set([
+    "rap", "cover", "covers", "remix", "reggae", "lofi", "piano",
+    "instrumental", "karaoke", "nightcore", "slowed", "reverb", "8d",
+    "tribute", "parody", "fanmade",
+  ]);
+
+  function isThemeCoverUpload(candidate) {
+    const text = normalizeText(
+      `${candidate.channel || candidate.uploader || ""} ${candidate.title || ""}`
+    );
+    const words = new Set(text.split(" ").filter(Boolean));
+    if (!words.has("anime")) return false;
+    for (const marker of THEME_COVER_MARKERS) {
+      if (words.has(marker)) return true;
+    }
+    return false;
+  }
+
+  // Words that appear in theme uploads but do not name another song:
+  // "الجزء الثاني", "شارة العمل", "opening", "TV size", ...
+  const THEME_FILLER_WORDS = new Set(
+    [
+      "جز", "اول", "اولي", "ثاني", "ثانيه", "ثالث", "ثالثه",
+      "رابع", "رابعه", "خامس", "خامسه", "سادس", "اخير", "اخيره",
+      "عمل", "نسخه", "كورس", "part", "season", "version", "opening",
+      "ending", "theme", "ost", "op", "ed", "tv", "size", "ver",
+      "vol", "volume", "first", "second", "third", "fourth", "fifth",
+      "final", "last",
+    ].map((w) => normalizeText(w))
+  );
+
+  // Significant words a candidate adds to the show title. A clean theme
+  // upload is the show name (plus artist, decoration, or instalment words).
+  // Anything else ("دروب ريمي", "أمي كم أهواها") is another song. Channel
+  // names are not trusted: a fan channel can smuggle its own name into the
+  // title and make a different song look clean.
+  function extraThemeTitleWords(title, targetTitle, artists) {
+    const words = normalizeText(title).split(" ").filter(Boolean);
+    const allowed = new Set();
+    const add = (word) => {
+      if (!word) return;
+      allowed.add(word);
+      allowed.add(stemWord(word));
+    };
+    for (const word of targetTitle.split(" ")) add(word);
+    for (const artist of artists || []) {
+      for (const word of normalizeText(artist).split(" ")) add(word);
+    }
+
+    const targetIsArabic = /[\u0600-\u06FF]/.test(targetTitle);
+    return words.filter((word) => {
+      if (word.length < 3) return false;
+      // Ignore the other script: bilingual titles are translations.
+      if (/[\u0600-\u06FF]/.test(word) !== targetIsArabic) return false;
+      if (allowed.has(word) || allowed.has(stemWord(word))) return false;
+      if (DECORATION_WORDS.has(word) || DECORATION_WORDS.has(stemWord(word))) return false;
+      if (THEME_FILLER_WORDS.has(word) || THEME_FILLER_WORDS.has(stemWord(word))) return false;
+      return true;
+    });
+  }
+
+  // Altered/reuploaded versions. These must never be auto-picked when the
+  // Spotify track is the normal song, but stay allowed when its title asks
+  // for that version (e.g. "Song (Remix)").
+  const WRONG_VERSION_MARKERS = [
+    "slowed", "reverb", "nightcore", "sped up", "speed up", "8d",
+    "bass boosted", "karaoke", "instrumental", "cover", "remix",
+    "bootleg", "mashup", "medley", "ringtone", "reaction", "tutorial",
+    "piano", "guitar", "violin",
+  ];
+
+  function isWrongVersionTitle(title, targetTitle) {
+    const raw = String(title || "").toLowerCase();
+    const target = normalizeText(targetTitle);
+    for (const marker of WRONG_VERSION_MARKERS) {
+      const norm = normalizeText(marker);
+      if (!norm || target.includes(norm)) continue;
+      // Check the raw title: normalizeText drops whole bracketed groups such
+      // as "(Official Reaction)", which would hide the marker.
+      const re = new RegExp(
+        `(?:^|[^a-z0-9])${norm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[^a-z0-9]|$)`
+      );
+      if (re.test(raw)) return true;
+    }
+    return false;
+  }
+
+  const THEME_CONTEXT_WORDS = new Set(
+    ["شاره", "بدايه", "مقدمه", "اغنيه", "opening", "intro", "theme", "soundtrack", "ost"].map(
+      (w) => normalizeText(w)
+    )
+  );
+
+  function hasThemeContext(title) {
+    const words = normalizeText(title).split(" ").filter(Boolean);
+    for (const word of words) {
+      if (THEME_CONTEXT_WORDS.has(word)) return true;
+      const stem = stemWord(word);
+      for (const marker of THEME_CONTEXT_WORDS) {
+        if (stemWord(marker) === stem) return true;
+      }
+    }
+    return false;
+  }
+
+  // Official/Topic/verified channels carry the real audio; fan reuploads often
+  // add an intro or replace the vocal. This is only a tiebreak, never a filter.
+  function isOfficialThemeChannel(candidate, meta) {
+    const channel = normalizeText(candidate.channel || candidate.uploader || "");
+    if (!channel) return false;
+    if (/(?:^|\s)topic$/.test(channel)) return true;
+    if (candidate.verified) return true;
+    const compact = channel.replace(/\s+/g, "");
+    return (meta.artists || [])
+      .map(normalizeText)
+      .some((artist) => artist && artist.replace(/\s+/g, "") === compact);
+  }
+
+  // The official Spacetoon upload is the reference audio for a Spacetoon song;
+  // fan channels ("Spacetoon Legend", "أغاني سبيس تون", singer channels) are
+  // not interchangeable with it.
+  const SPACETOON_CHANNELS = new Set(
+    ["spacetoon", "سبيستون", "spacetoon tv", "spacetoon channel", "قناه سبيستون"].map(normalizeText)
+  );
+
+  function isSpacetoonChannel(candidate) {
+    const channel = normalizeText(candidate.channel || candidate.uploader || "");
+    if (!channel) return false;
+    if (SPACETOON_CHANNELS.has(channel)) return true;
+    // Dual-named channels such as "Spacetoon - سبيستون".
+    const parts = channel.split(/[-|]/).map((part) => part.trim()).filter(Boolean);
+    return parts.length === 2 && parts.every((part) => SPACETOON_CHANNELS.has(part));
+  }
+
+  // Tarek Tourgane performs most (not all) of the Spacetoon themes and owns
+  // the artist channels for them. Used only to recognise official uploads..
+  function isTarekChannel(candidate) {
+    const channel = normalizeText(candidate.channel || candidate.uploader || "");
+    return Boolean(channel) && /tarek tourgane|طارق العربي طرقان/.test(channel);
+  }
+
+  // A sequel/instalment upload ("Part 3", "Season 2", "new") is a different
+  // song from the base theme even when the show name matches.
+  function hasMismatchedVersion(candidate, targetTitle) {
+    const cand = normalizeText(candidate.title);
+    const target = normalizeText(targetTitle);
+    if (/الجز/.test(cand) && !/الجز/.test(target)) return true;
+    const stems = (text) =>
+      new Set(
+        normalizeText(text)
+          .split(" ")
+          .filter(Boolean)
+          .map(stemWord)
+      );
+    const candStems = stems(candidate.title);
+    const targetStems = stems(targetTitle);
+    return SEQUEL_MARKERS.some((marker) => {
+      const stem = stemWord(normalizeText(marker));
+      return stem && candStems.has(stem) && !targetStems.has(stem);
+    });
+  }
+
+  // Show names often lead with a generic word ("مغامرات سوسان",
+  // "حكايات فرحان"). Those words alone cannot identify the song, so drop them
+  // before comparing; every remaining word must appear in the candidate title.
+  const THEME_TITLE_PREFIXES = new Set([
+    "مغامرات",
+    "ابطال",
+    "حكايات",
+    "عالم",
+    "رحله",
+    "جزيره",
+    "مدينه",
+  ]);
+
+  function sharesThemeHeadline(candidate, targetTitle) {
+    const targetWords = normalizeText(targetTitle).split(" ").filter(Boolean);
+    const core = targetWords.filter(
+      (word) => word.length >= 3 && !THEME_TITLE_PREFIXES.has(word)
+    );
+    if (!core.length) return false;
+    const candWords = new Set(
+      normalizeText(candidate.title).split(" ").filter(Boolean).map(stemWord)
+    );
+    return core.every((word) => candWords.has(stemWord(word)));
+  }
+
+  function isOfficialThemeArtist(candidate) {
+    return isSpacetoonChannel(candidate) || isTarekChannel(candidate);
+  }
+
+  // A concert taping ("كوميك كون دبي", "حفلة ...") is not the studio theme, and
+  // a short cut is not the full song. Everything else competes by views.
+  const THEME_EVENT_MARKERS = [
+    "كوميك كون",
+    "comic con",
+    "حفله",
+    "حفلة",
+    "مهرجان",
+    "festival",
+    "concert",
+    "live at",
+    "live from",
+  ];
+
+  function isThemeEventUpload(candidate, targetTitle) {
+    const title = normalizeText(candidate.title);
+    const target = normalizeText(targetTitle);
+    return THEME_EVENT_MARKERS.some((marker) => {
+      const norm = normalizeText(marker);
+      return norm && title.includes(norm) && !target.includes(norm);
+    });
+  }
+
+  // Among the official uploads of a theme, take the one with the most views
+  // that is a full studio-length upload; a near-length version breaks ties.
+  function pickThemeUpload(list, targetTitle, meta) {
+    const target = meta.durationMs ? Math.round(meta.durationMs / 1000) : 0;
+    let best = null;
+    let bestKey = null;
+    for (const candidate of list || []) {
+      const offSong =
+        isThemeEventUpload(candidate, targetTitle) ||
+        (target > 0 && candidate.duration > 0 && candidate.duration < target * 0.8);
+      const versionExtra =
+        PART_MARKER_RE.test(normalizeText(targetTitle)) &&
+        hasMismatchedVersion(candidate, targetTitle)
+          ? 1
+          : 0;
+      const delta =
+        target > 0 && candidate.duration > 0
+          ? Math.abs(candidate.duration - target)
+          : 999;
+      // Only an explicit part/season in the Spotify name makes the version
+      // decisive. Otherwise views choose among the official uploads, even when
+      // one is labelled "Part 2" or "Season 3".
+      const key = [
+        offSong ? 1 : 0,
+        versionExtra,
+        -(Number(candidate.views) || 0),
+        delta,
+      ];
+      if (
+        !bestKey ||
+        key[0] < bestKey[0] ||
+        (key[0] === bestKey[0] &&
+          (key[1] < bestKey[1] ||
+            (key[1] === bestKey[1] &&
+              (key[2] < bestKey[2] ||
+                (key[2] === bestKey[2] && key[3] < bestKey[3])))))
+      ) {
+        best = candidate;
+        bestKey = key;
+      }
+    }
+    return best;
+  }
+
+  // Among equally valid uploads, the one with the most views is the version
+  // people actually listen to (and the one YouTube itself ranks highest).
+  function pickMostViewed(list) {
+    let best = null;
+    for (const candidate of list || []) {
+      if (!best) {
+        best = candidate;
+        continue;
+      }
+      const views = Number(candidate.views) || 0;
+      const bestViews = Number(best.views) || 0;
+      const score = Number(candidate.score) || 0;
+      const bestScore = Number(best.score) || 0;
+      if (views > bestViews || (views === bestViews && score > bestScore)) {
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
+  function durationNearTarget(candidate, meta, slackSec) {
+    const target = meta.durationMs ? Math.round(meta.durationMs / 1000) : 0;
+    if (!(target > 0) || !(candidate.duration > 0)) return true;
+    return Math.abs(candidate.duration - target) <= Math.max(slackSec, target * 0.4);
+  }
+
+  // Artist-run channels and Topic channels are the authoritative upload for a
+  // normal song. Verified channels are a weaker signal; lyrics/fan reuploads
+  // have neither.
+  function isArtistChannel(candidate, meta) {
+    const channel = normalizeText(candidate.channel || candidate.uploader || "");
+    if (!channel) return false;
+    const topic = /^(.*?)\s*-\s*topic$/.exec(channel);
+    const base = (topic ? topic[1] : channel).replace(/\s+/g, "");
+    if (!base) return false;
+    const artists = (meta.artists || []).map(normalizeText).filter(Boolean);
+    if (artists.some((artist) => artist.replace(/\s+/g, "") === base)) return true;
+    return Boolean(candidate.verified) && artists.some((artist) => artist && channel.includes(artist));
+  }
+
+  function candidateAuthority(candidate, meta) {
+    return isArtistChannel(candidate, meta) ? 2 : 0;
+  }
+
+  // A non-live Spotify track should not resolve to a concert/theatre upload
+  // just because it has more views. Tracks that ask for a live version are
+  // handled by the caller and stay allowed.
+  function isLiveVersionTitle(title) {
+    const raw = String(title || "").toLowerCase();
+    if (/(?:^|[^a-z])(?:live|concert)(?:[^a-z]|$)/.test(raw)) return true;
+    return /(?:^|[\s\-\[\(])(?:حفلة|حفله|لايف|مسرح)(?:[\s\]\)\-]|$)/.test(raw);
+  }
+
+  function targetAsksForLive(name) {
+    const raw = String(name || "").toLowerCase();
+    return (
+      /(?:^|[^a-z])(?:live|concert)(?:[^a-z]|$)/.test(raw) ||
+      /حفلة|حفله|لايف|مسرح/.test(raw)
+    );
+  }
+
+  // Normal songs: the artist's own channel/Topic upload wins when it exists
+  // ("first artist"); otherwise take the most-viewed valid match from the
+  // search list. A barely-viewed clone must not beat the popular upload.
+  function pickAuthoritativeSong(entries, meta) {
+    const list = (entries || []).map((entry) => entry.candidate);
+    const targetTitle = normalizeText(cleanTitleForQuery(meta.name));
+    const owned = list.filter(
+      (candidate) =>
+        candidateAuthority(candidate, meta) > 0 &&
+        channelLooksReal(candidate) &&
+        titleMatchesTarget(candidate.title, targetTitle)
+    );
+    return pickMostViewed(owned.length ? owned : list);
+  }
+
+  function pickFirstListSong(candidates, meta, preferArtist) {
+    const targetTitle = normalizeText(cleanTitleForQuery(meta.name));
+    if (PART_MARKER_RE.test(targetTitle)) return null;
+    const normArtists = (meta.artists || []).map(normalizeText).filter(Boolean);
+
+    let first = null;
+    let firstKey = null;
+    let firstClean = null;
+    let firstCleanKey = null;
+    const cleans = [];
+    const normals = [];
+    const passed = [];
+    // Providers each number their own list from zero, so two real uploads can
+    // share the same rank. Break that tie by views (then score) instead of
+    // letting provider merge order decide.
+    const betterThan = (candidate, key, best, bestKey) => {
+      if (!bestKey) return true;
+      if (key[0] !== bestKey[0]) return key[0] < bestKey[0];
+      if (key[1] !== bestKey[1]) return key[1] < bestKey[1];
+      const views = Number(candidate.views) || 0;
+      const bestViews = Number(best.views) || 0;
+      if (views !== bestViews) return views > bestViews;
+      return (Number(candidate.score) || 0) > (Number(best.score) || 0);
+    };
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      if (candidate._titleMatched === false) continue;
+      if (!(candidate.duration >= 45 && candidate.duration <= 600)) continue;
+      // A 75-second theme is not the same song as a 186-second track that
+      // happens to share its name. Keep theme uploads near the Spotify length.
+      if (!preferArtist && !durationNearTarget(candidate, meta, 30)) continue;
+      if (!preferArtist && isThemeCoverUpload(candidate)) continue;
+      const titleNorm = normalizeText(candidate.title);
+      const channelNorm = normalizeText(candidate.channel || candidate.uploader || "");
+      const extras = preferArtist
+        ? []
+        : extraThemeTitleWords(candidate.title, targetTitle, meta.artists);
+      // The artist must lead the title or the channel: "Amon - Let It Go"
+      // matches, but "Let It Go by Morissette Amon" is another artist.
+      const artistLeads = (text) =>
+        normArtists.some(
+          (artist) => text === artist || text.startsWith(artist + " ")
+        );
+      const artistMatched = preferArtist && (artistLeads(titleNorm) || artistLeads(channelNorm));
+      // A normal song must name its artist and its title: that keeps a
+      // same-titled song by someone else out of the pick. A theme upload can
+      // instead be titled like the show itself, or marked as a song.
+      if (preferArtist) {
+        if (!artistMatched) continue;
+      } else if (!isSongUpload(candidate) && !titleMatchesTarget(titleNorm, targetTitle)) {
+        const officialAlias =
+          isThemeTrack(meta) &&
+          isOfficialThemeArtist(candidate) &&
+          sharesThemeHeadline(candidate, targetTitle);
+        if (!officialAlias) continue;
+      }
+      if (preferArtist && !targetAsksForLive(meta.name) && isLiveVersionTitle(candidate.title)) {
+        continue;
+      }
+      if (isClipUpload(candidate, targetTitle)) continue;
+      if (isWrongVersionTitle(candidate.title, targetTitle)) continue;
+      passed.push(candidate);
+      // A normal song is found through "artist + title", so that list is
+      // authoritative. A Spacetoon theme is found through the bare show name,
+      // but only near the top: deeper results are unrelated.
+      const bare = Number(candidate.bareRank);
+      const artist = Number(candidate.artistRank);
+      const primary = preferArtist
+        ? artist
+        : (Number.isFinite(bare) && bare <= 5 ? bare : undefined);
+      const secondary = preferArtist ? bare : artist;
+      let key;
+      if (Number.isFinite(primary)) key = [0, primary];
+      else if (Number.isFinite(secondary)) key = [1, secondary];
+      else key = [2, Number.isFinite(Number(candidate.rank)) ? Number(candidate.rank) : i];
+      if (betterThan(candidate, key, first, firstKey)) {
+        firstKey = key;
+        first = candidate;
+      }
+      if (preferArtist) {
+        normals.push({ candidate, key });
+      }
+      // A base theme may be uploaded with an instalment suffix, but a title
+      // that names a different song/show must not be trusted just because
+      // YouTube ranked it first.
+      if (!preferArtist && extras.length === 0) {
+        cleans.push({ candidate, key });
+        if (betterThan(candidate, key, firstClean, firstCleanKey)) {
+          firstCleanKey = key;
+          firstClean = candidate;
+        }
+      }
+    }
+
+    // Start from the best-ranked candidate. A cleaner title can break the tie,
+    // but only inside the same small window: a 488-view "2022" clip must not
+    // beat the real upload just because it says "أغنية".
+    let selected = first;
+    let selectedKey = firstKey;
+    if (
+      !preferArtist &&
+      firstClean &&
+      firstKey &&
+      firstCleanKey[0] === firstKey[0] &&
+      firstCleanKey[1] <= firstKey[1] + 2
+    ) {
+      selected = firstClean;
+      selectedKey = firstCleanKey;
+    }
+    if (preferArtist && normals.length) {
+      selected = pickAuthoritativeSong(normals, meta) || selected;
+    }
+    if (!preferArtist && selected && cleans.length && !isOfficialThemeChannel(selected, meta)) {
+      cleans.sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1]);
+      // A title that says "شارة"/"opening" is the actual theme; a bare show
+      // name may be a clip. Stay inside the same top window.
+      const contextPick = cleans.find(
+        (entry) =>
+          selectedKey &&
+          entry.key[0] === selectedKey[0] &&
+          entry.key[1] <= selectedKey[1] + 2 &&
+          hasThemeContext(entry.candidate.title) &&
+          durationNearTarget(entry.candidate, meta, 30)
+      );
+      if (contextPick) {
+        selected = contextPick.candidate;
+        selectedKey = contextPick.key;
+      }
+      // A clean official upload of exactly this song, near the Spotify
+      // length, beats a fan reupload even when it ranks a little lower.
+      if (!isOfficialThemeChannel(selected, meta)) {
+        const official = cleans.find(
+          (entry) =>
+            isOfficialThemeChannel(entry.candidate, meta) &&
+            normalizeText(entry.candidate.title) === targetTitle &&
+            durationNearTarget(entry.candidate, meta, 15)
+        );
+        if (official) selected = official.candidate;
+      }
+    }
+    // Spacetoon songs live on the Spacetoon channel, and most of their themes
+    // are performed by Tarek Tourgane. Preference order: official Spacetoon
+    // channel, then his artist channels, then whatever matched best.
+    if (!preferArtist && passed.length) {
+      const onSong = passed.filter(
+        (candidate) =>
+          durationNearTarget(candidate, meta, 25) &&
+          (titleMatchesTarget(candidate.title, targetTitle) ||
+            (isOfficialThemeArtist(candidate) && sharesThemeHeadline(candidate, targetTitle))) &&
+          // The closing theme shares the show name but is a different song.
+          !hasMismatchedEdition(candidate.title, targetTitle) &&
+          // A part/season label disqualifies a fan upload, but the official
+          // Spacetoon channel is still the reference for the show. It is ranked
+          // below an exact-version upload instead of being dropped.
+          (!hasMismatchedVersion(candidate, targetTitle) || isSpacetoonChannel(candidate))
+      );
+      // Official Spacetoon channel first, then the most-watched valid song.
+      // A scene/recap upload that merely names the show must never win.
+      const songish = onSong.filter(isThemeSongUpload);
+      const pool = songish.length ? songish : onSong;
+      const spacPick = pickThemeUpload(pool.filter(isSpacetoonChannel), targetTitle, meta);
+      selected = spacPick || pickMostViewed(pool) || selected;
+    }
+    return selected;
   }
 
   function scoreYouTubeCandidate(cand, meta) {
@@ -934,6 +1930,7 @@
     else if (targetDurSec > 0 && targetDurSec < 480 && cand.duration > 900) score -= 140;
 
     let titleMatched = true;
+    const candStems = new Set(normCandTitle.split(" ").filter(Boolean).map(stemWord));
     if (targetTitle) {
       if (normCandTitle === targetTitle) score += 80;
       else if (
@@ -941,6 +1938,8 @@
         (spacelessTargetTitle.length >= 4 && spacelessCandTitle.includes(spacelessTargetTitle))
       ) {
         score += 65;
+      } else if (titleMatchesTarget(normCandTitle, targetTitle)) {
+        score += 55;
       } else {
         // Compare whole words, never substrings: short words like "el" would
         // otherwise match inside unrelated words (e.g. "officiel") and let
@@ -950,7 +1949,7 @@
         const countWord = (w) =>
           new RegExp(`(?:^|\\s)${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`).test(
             normCandTitle
-          );
+          ) || candStems.has(stemWord(w));
         const hits = words.filter(countWord).length;
         const strongHits = strongWords.filter(countWord).length;
         const denom = strongWords.length || words.length;
@@ -1000,17 +1999,111 @@
       }
     }
 
+    // Reject scenes, sketches, nostalgia montages, TV clips, etc. A real song
+    // upload must win even when the clip title contains the song name.
+    for (const clip of CLIP_MARKERS) {
+      const marker = normalizeText(clip);
+      if (
+        marker &&
+        !targetTitle.includes(marker) &&
+        (normCandTitle.includes(marker) || normChannel.includes(marker))
+      ) {
+        score -= 130;
+      }
+    }
+
+    const candWordList = normCandTitle.split(" ").filter(Boolean);
+    const candWords = new Set(candWordList);
+    const targetWords = new Set(targetTitle.split(" ").filter(Boolean));
+
+    // A different instalment ("Z Kai", "Super", "Season 2") is a different song.
+    for (const sequel of SEQUEL_MARKERS) {
+      if (candWords.has(sequel) && !targetWords.has(sequel)) score -= 70;
+    }
+
+    // "الجزء الثاني/الثالث" are different songs from the base theme.
+    if (/الجز/.test(normCandTitle) && !/الجز/.test(targetTitle)) {
+      score -= 150;
+    }
+
+    // The closing theme is a different song from the opening, even when both
+    // reduce to the same show name.
+    if (hasMismatchedEdition(cand.title, targetTitle)) {
+      score -= 220;
+      titleMatched = false;
+    }
+
+    // Reward uploads that clearly present themselves as a song/theme.
+    for (const song of SONG_MARKERS) {
+      const marker = normalizeText(song);
+      if (marker && (normCandTitle.includes(marker) || normChannel.includes(marker))) {
+        score += 25;
+        break;
+      }
+    }
+
+    // Precision: a candidate that adds several significant words is usually a
+    // different song ("دروب ريمي - أمي كم أهواها" vs just "ريمي").
+    if (titleMatched) {
+      const allowed = new Set();
+      const addAllowed = (word) => {
+        if (!word) return;
+        allowed.add(word);
+        allowed.add(stemWord(word));
+      };
+      for (const w of targetWords) addAllowed(w);
+      for (const a of normArtists) for (const w of a.split(" ")) addAllowed(w);
+      for (const w of normChannel.split(" ")) addAllowed(w);
+      // Ignore words in the other script: bilingual titles like
+      // "Abtal el Digital ... ابطال الديجيتال" are translations, not extra songs.
+      const targetIsArabic = /[\u0600-\u06FF]/.test(targetTitle);
+      const extras = candWordList.filter((w) => {
+        if (w.length < 3) return false;
+        const isArabicWord = /[\u0600-\u06FF]/.test(w);
+        if (isArabicWord !== targetIsArabic) return false;
+        return (
+          !allowed.has(w) &&
+          !allowed.has(stemWord(w)) &&
+          !DECORATION_WORDS.has(w) &&
+          !DECORATION_WORDS.has(stemWord(w))
+        );
+      });
+      if (extras.length) score -= Math.min(300, extras.length * 80);
+    }
+
     if (targetDurSec > 0 && cand.duration > 0) {
       const diff = Math.abs(cand.duration - targetDurSec);
-      if (diff <= 3) score += 50;
-      else if (diff <= 8) score += 35;
-      else if (diff <= 18) score += 18;
-      else if (diff <= 40) score += 4;
-      else if (diff > 90) score -= 55;
+      if (diff <= 3) score += 150;
+      else if (diff <= 8) score += 120;
+      else if (diff <= 15) score += 60;
+      else if (diff > 50) score -= 150;
+      else if (diff > 30) score -= 40;
+    }
+
+    // YouTube's own ranking is a useful tiebreaker: the first results are
+    // usually the official song. Keep it moderate so a popular same-titled
+    // song by another artist cannot outrank the real one.
+    const rank = Number(cand.rank);
+    if (Number.isFinite(rank) && rank >= 0) {
+      score += Math.max(0, 110 - rank * 14);
     }
 
     if (cand.views > 0) {
       score += Math.min(14, Math.round(Math.log10(cand.views + 1) * 2.2));
+    }
+
+    // An official Spacetoon/Tarek upload named just with the song ("سوسان")
+    // still belongs to the show theme ("مغامرات سوسان"). Accept it when the
+    // channel is authoritative and the headline word is present.
+    if (
+      !titleMatched &&
+      !hasMismatchedEdition(cand.title, targetTitle) &&
+      isThemeTrack(meta) &&
+      isOfficialThemeArtist(cand) &&
+      sharesThemeHeadline(cand, targetTitle)
+    ) {
+      titleMatched = true;
+      score += 40;
     }
 
     cand._titleMatched = titleMatched;
@@ -1022,54 +2115,186 @@
     if (memCached?.items?.length && Date.now() - (Number(memCached.fetchedAt) || 0) < YT_CANDIDATES_TTL) {
       return memCached.items;
     }
-    const idbCached = await idbGetValue(`cand:${meta.uri}`).catch(() => null);
+    const idbCached = await idbGetValue(`cand14:${meta.uri}`).catch(() => null);
     if (idbCached?.items?.length && Date.now() - (idbCached.at || 0) < YT_CANDIDATES_TTL) {
       ytCandidateCache.set(meta.uri, { items: idbCached.items, fetchedAt: Date.now() });
       return idbCached.items;
     }
 
-    const cleanTitle = cleanTitleForQuery(meta.name);
-    const artistsText = (meta.artists || []).slice(0, 2).join(" ");
-    const rawQuery = [artistsText, cleanTitle].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
-    const asciiQuery = rawQuery.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    // Search the bare title (YouTube ranks the official song first) and also
+    // "artist + title" (needed for generic titles like "Paralysé"). Merge every
+    // provider so a fast-but-poor result list cannot hide the right video.
+    const rawQuery = cleanTitleForQuery(meta.name).replace(/\s+/g, " ").trim();
     if (!rawQuery) return [];
 
-    const runSearch = async (qStr) => {
-      const providers = [
-        ...PIPED_INSTANCES.map((u) => () => searchPiped(u, qStr)),
-        ...INVIDIOUS_INSTANCES.map((u) => () => searchInvidious(u, qStr)),
-      ];
-      return await Promise.any(
-        providers.map(async (fn) => {
-          const list = await fn();
-          if (!list || !list.length) throw new Error("Empty search result");
-          return list;
-        })
-      );
-    };
+    const artistsText = (meta.artists || []).slice(0, 2).join(" ").trim();
+    const primaryArtist = meta.artists?.[0] || "";
+    const queries = [rawQuery];
+    const bareQueries = new Set(queries);
+    // YouTube often uses the singular form for a theme, while Spotify uses the
+    // plural. Keep the original query too; the extra variant only adds options.
+    const singular = singularizeArabicTitle(rawQuery);
+    if (singular !== rawQuery) {
+      queries.push(singular);
+      bareQueries.add(singular);
+    }
+    if (
+      artistsText &&
+      primaryArtist &&
+      !normalizeText(rawQuery).includes(normalizeText(primaryArtist))
+    ) {
+      queries.push(`${artistsText} ${rawQuery}`.replace(/\s+/g, " ").trim());
+    }
 
     const byId = new Map();
-    try {
-      const winner = await (asciiQuery !== rawQuery
-        ? Promise.any([runSearch(rawQuery), runSearch(asciiQuery)])
-        : runSearch(rawQuery));
-      for (const item of winner || []) {
-        if (!byId.has(item.videoId)) byId.set(item.videoId, item);
+    const merge = (list, isBare) => {
+      for (const item of list || []) {
+        const prev = byId.get(item.videoId);
+        if (!prev) {
+          const entry = { ...item };
+          if (Number.isFinite(item.rank)) {
+            entry[isBare ? "bareRank" : "artistRank"] = item.rank;
+          }
+          byId.set(item.videoId, entry);
+          continue;
+        }
+        if (Number.isFinite(item.rank)) {
+          if (!Number.isFinite(prev.rank) || item.rank < prev.rank) prev.rank = item.rank;
+          const key = isBare ? "bareRank" : "artistRank";
+          if (!Number.isFinite(prev[key]) || item.rank < prev[key]) prev[key] = item.rank;
+        }
       }
-    } catch {}
+    };
+
+    // Providers are searched in tiers, fastest first. The Piped mirrors answer
+    // in ~0.4 s; the Invidious fallbacks sit on distant hosts that are often
+    // rate-limited, so they are only asked when the fast tier returned nothing
+    // at all. Their results come and go, so consulting them while Piped already
+    // answered would make the same track resolve differently on every run.
+    // Failed hosts rest for a few minutes instead of slowing every search down.
+    const runProviderTier = async (tier) => {
+      const active = tier.filter((entry) => (providerRest.get(entry.key) || 0) <= Date.now());
+      if (!active.length) return 0;
+      await Promise.all(
+        queries.map(async (qStr) => {
+          const isBare = bareQueries.has(qStr);
+          const settled = await Promise.allSettled(active.map((entry) => entry.run(qStr)));
+          settled.forEach((result, index) => {
+            const entry = active[index];
+            if (result.status === "fulfilled") {
+              providerRest.delete(entry.key);
+              merge(result.value, isBare);
+            } else {
+              // A fast mirror recovers quickly, so it is only benched for a
+              // moment; a timed-out host is left alone for longer.
+              providerRest.set(entry.key, Date.now() + (entry.restMs || PROVIDER_REST_MS));
+            }
+          });
+        })
+      );
+      return active.length;
+    };
+
+    const pipedRan = await runProviderTier(
+      PIPED_INSTANCES.map((base) => ({
+        key: `piped:${base}`,
+        restMs: PROVIDER_REST_SHORT_MS,
+        run: (q) => searchPiped(base, q),
+      }))
+    );
+    // Only reach for the flaky fallback when the fast mirrors really answered
+    // nothing. If they were all resting we know nothing, so adding whatever a
+    // half-dead host returns would just make this run differ from the next.
+    if (pipedRan && byId.size === 0) {
+      await runProviderTier(
+        INVIDIOUS_INSTANCES.map((base) => ({
+          key: `invidious:${base}`,
+          run: (q) => searchInvidious(base, q),
+        }))
+      );
+    }
+
+    // Search providers regularly hide the official Spacetoon upload of a theme
+    // ("ون بيس", "أدغال الديجيتال", "ريمي"). Merge the theme uploads from the
+    // channel's own song playlist so the reference version always competes.
+    if (isThemeTrack(meta)) {
+      const targetTitle = normalizeText(cleanTitleForQuery(meta.name));
+      const targetSec = meta.durationMs ? Math.round(meta.durationMs / 1000) : 0;
+      const catalog = await loadSpacetoonCatalog().catch(() => []);
+      const catalogMatches = (catalog || []).filter((candidate) => {
+        if (!titleMatchesTarget(candidate.title, targetTitle)) return false;
+        if (isClipUpload(candidate, targetTitle)) return false;
+        if (isThemeCoverUpload(candidate)) return false;
+        if (hasMismatchedEdition(candidate.title, targetTitle)) return false;
+        if (extraThemeTitleWords(candidate.title, targetTitle, meta.artists || []).length) {
+          return false;
+        }
+        if (!durationNearTarget(candidate, meta, 30)) return false;
+        // A part-specific Spotify track must not resolve to another instalment.
+        if (PART_MARKER_RE.test(targetTitle) && hasMismatchedVersion(candidate, targetTitle)) {
+          return false;
+        }
+        return true;
+      });
+      // The playlist has no view counts; hydrate the closest-length matches so
+      // the most watched official upload wins (parts of the same show differ).
+      catalogMatches.sort((a, b) => {
+        const da = targetSec ? Math.abs((a.duration || 0) - targetSec) : 0;
+        const db = targetSec ? Math.abs((b.duration || 0) - targetSec) : 0;
+        return da - db;
+      });
+      await Promise.all(
+        catalogMatches.slice(0, 4).map(async (candidate) => {
+          const existing = byId.get(candidate.videoId);
+          if (existing && Number(existing.views) > 0) return;
+          const views = await fetchVideoViewCount(candidate.videoId);
+          if (!(views > 0)) return;
+          const entry = existing || candidate;
+          entry.views = views;
+          if (!existing) byId.set(candidate.videoId, entry);
+        })
+      );
+      for (const candidate of catalogMatches) {
+        if (!byId.has(candidate.videoId)) byId.set(candidate.videoId, { ...candidate });
+      }
+    }
+
+    await attachChannelSubs(Array.from(byId.values()), meta);
 
     const scored = Array.from(byId.values())
       .map((cand) => {
         const score = scoreYouTubeCandidate(cand, meta);
         return { ...cand, score };
       })
-      .sort((a, b) => b.score - a.score);
+      .sort((a, b) => b.score - a.score)
+      .filter((cand) => !isThemeTrack(meta) || !isThemeCoverUpload(cand));
     const titleMatchedOnly = scored.filter((c) => c._titleMatched !== false);
-    const ranked = (titleMatchedOnly.length ? titleMatchedOnly : scored).slice(0, 6);
+    let ranked = titleMatchedOnly.length ? titleMatchedOnly : scored;
+
+    // Official channel uploads from the catalog must survive the top-12 cut.
+    // The most watched one leads, so a part-specific track (where the picker
+    // below declines to choose) still plays the right official upload.
+    const catalogPicks = ranked.filter((c) => c.catalog);
+    if (catalogPicks.length) {
+      // Rank the official uploads by the same score as everyone else. Sorting
+      // them by raw views let a high-view upload of another song (for example
+      // an ending theme) lead the whole list.
+      catalogPicks.sort((a, b) => b.score - a.score || (Number(b.views) || 0) - (Number(a.views) || 0));
+      ranked = [...catalogPicks, ...ranked.filter((c) => !c.catalog)];
+    }
+
+    // For a base theme, use the first song in the search list, including
+    // instalment uploads. No view counting. Promote it before the top-12 cut so
+    // the cached list always contains it.
+    const firstSong = pickFirstListSong(ranked, meta, !isThemeTrack(meta));
+    if (firstSong) {
+      ranked = [firstSong, ...ranked.filter((c) => c.videoId !== firstSong.videoId)];
+    }
+    ranked = ranked.slice(0, 12);
 
     if (ranked.length) {
       ytCandidateCache.set(meta.uri, { items: ranked, fetchedAt: Date.now() });
-      idbSetValue(`cand:${meta.uri}`, { items: ranked, at: Date.now() });
+      idbSetValue(`cand14:${meta.uri}`, { items: ranked, at: Date.now() });
     }
     return ranked;
   }
@@ -1684,25 +2909,6 @@
     return Math.max(1, Math.min(100, Math.round(Math.pow(v, 1.55) * 100 * normFactor)));
   }
 
-  function computeMatchedAudioGain(rawSpotifyFraction) {
-    const v = Math.min(1, Math.max(0, Number(rawSpotifyFraction) || 0));
-    if (v <= 0) return 0;
-    const normFactor = !spotifyNormEnabled
-      ? 0.9
-      : spotifyNormLevel === 0
-      ? 0.36
-      : spotifyNormLevel === 2
-      ? 0.72
-      : 0.5;
-    let gain = Math.pow(v, 2.05) * normFactor;
-    if (spotifyNormEnabled && typeof currentLoudnessDb === "number" && Number.isFinite(currentLoudnessDb)) {
-      const targetRelDb = spotifyNormLevel === 0 ? -9 : spotifyNormLevel === 2 ? 3 : 0;
-      const trackAdj = Math.pow(10, (targetRelDb - currentLoudnessDb) / 20);
-      gain *= Math.min(1.35, Math.max(0.35, trackAdj));
-    }
-    return Math.min(1, Math.max(0.005, gain));
-  }
-
   function syncSpotifyVolumeToYt(force = false) {
     if (!activeSession || (playbackMode === "none" && !ytFrame && !audioEl)) return;
     refreshSpotifyNormSettings();
@@ -1715,14 +2921,7 @@
     } catch {}
 
     if (playbackMode === "audio" && audioEl) {
-      const gain = computeMatchedAudioGain(rawFrac);
-      const isMutedNow = muted || rawFrac <= 0;
-      if (force || isMutedNow !== lastMuted || Math.abs(gain - audioEl.volume) > 0.005) {
-        lastMuted = isMutedNow;
-        lastVolume = Math.round(gain * 100);
-        audioEl.muted = isMutedNow;
-        audioEl.volume = gain;
-      }
+      applyOutputGain(force);
       return;
     }
 
@@ -2013,6 +3212,30 @@
     });
   }
 
+  async function idbDeletePrefix(prefix) {
+    const db = await getSessionDb();
+    if (!db) return 0;
+    return await new Promise((resolve) => {
+      try {
+        const store = db.transaction("state", "readwrite").objectStore("state");
+        const req = store.getAllKeys();
+        let removed = 0;
+        req.onsuccess = () => {
+          for (const key of req.result || []) {
+            if (typeof key === "string" && key.startsWith(prefix)) {
+              store.delete(key);
+              removed++;
+            }
+          }
+          resolve(removed);
+        };
+        req.onerror = () => resolve(0);
+      } catch {
+        resolve(0);
+      }
+    });
+  }
+
   async function idbGetValue(key) {
     const db = await getSessionDb();
     if (!db) return null;
@@ -2092,6 +3315,9 @@
   function teardownEngines() {
     clearPlaybackTimers();
     resetAudioStream();
+    stopLoudnessMeter();
+    clearPreloadEls();
+    audioEngineMode = "none";
     audioLoadSeq++;
     adShieldMuted = false;
     adPlaying = false;
@@ -2131,6 +3357,7 @@
     pendingStartSec = 0;
     activeSession = null;
     if (clearSaved) clearLastSession();
+    clearMediaSession();
     document.body.classList.remove("pu-active-bar");
     refreshRowActiveStates();
     syncQueuePanel();
@@ -2214,6 +3441,7 @@
           });
         }
       } else if (playbackMode === "audio" && audioEl) {
+        resumeAudioGraph();
         void audioEl.play().catch(() => {});
       } else {
         postYtCommand("playVideo");
@@ -2243,7 +3471,14 @@
         // Give the chunked engine time to fetch its init segment (or a seek
         // window) before declaring it stalled; once it has started, 4-5 s is
         // a real stall.
-        const startupGrace = audioStream && !audioStream.started ? 12000 : 4000;
+        const startupGrace =
+          audioEngineMode === "native"
+            ? nativeStreamRestored
+              ? 3000
+              : 7000
+            : audioStream && !audioStream.started
+              ? 12000
+              : 4000;
         if (
           (!ytReady && idleSinceLoad > startupGrace) ||
           (idleSinceAdvance > Math.max(startupGrace, 5000) && !isSeeking)
@@ -2251,6 +3486,13 @@
           if (curCand) {
             if (curCand.videoId) {
               directAudioFailures.set(curCand.videoId, Date.now() + 10 * 60 * 1000);
+              // A URL carried over from the last run that stalls is not worth
+              // keeping: resolve a fresh one next time instead of stalling
+              // again, and let the embed play now.
+              if (nativeStreamRestored) {
+                directAudioCache.delete(curCand.videoId);
+                saveDirectAudioCache();
+              }
             }
             loadNoCookieIframe(curCand, Math.floor(ytCurrentTime || pendingStartSec || 0));
           }
@@ -2305,86 +3547,255 @@
       if (!raw) return;
       const items = JSON.parse(raw);
       if (!Array.isArray(items)) return;
-      const now = Date.now();
       for (const entry of items) {
         if (!Array.isArray(entry) || entry.length !== 2) continue;
         const [videoId, info] = entry;
-        if (!videoId || !info?.url) continue;
-        if (!(now - Number(info.fetchedAt) < DIRECT_AUDIO_TTL)) continue;
-        directAudioCache.set(videoId, info);
+        if (!videoId || !streamEntryValid(info)) continue;
+        directAudioCache.set(videoId, { ...info, restored: true });
       }
+    } catch {}
+  }
+
+  async function loadPersistedStreamCache() {
+    try {
+      const items = await idbGetValue("streams10");
+      if (!Array.isArray(items)) return;
+      for (const entry of items) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [videoId, info] = entry;
+        if (!videoId || !streamEntryValid(info)) continue;
+        if (!directAudioCache.has(videoId)) directAudioCache.set(videoId, { ...info, restored: true });
+      }
+      debugLog("stream cache restored", { size: directAudioCache.size });
     } catch {}
   }
 
   function saveDirectAudioCache() {
     try {
-      const now = Date.now();
       const items = [];
       for (const [videoId, info] of directAudioCache) {
-        if (info?.url && now - Number(info.fetchedAt) < DIRECT_AUDIO_TTL) {
-          items.push([videoId, info]);
-        }
+        if (streamEntryValid(info)) items.push([videoId, info]);
       }
-      sessionStorage.setItem(STORAGE_DIRECT_AUDIO, JSON.stringify(items.slice(-30)));
-      debugLog("cache saved", { items: items.length, bytes: JSON.stringify(items).length });
+      const trimmed = items.slice(-30);
+      sessionStorage.setItem(STORAGE_DIRECT_AUDIO, JSON.stringify(trimmed));
+      idbSetValue("streams10", trimmed);
     } catch (error) {
       debugLog("cache save failed", { error: String(error) });
     }
   }
 
-  async function resolveDirectAudioStream(videoId) {
-    const cached = directAudioCache.get(videoId);
-    debugLog("resolve", { videoId, cached: Boolean(cached), map: directAudioCache.size });
-    if (cached && Date.now() - cached.fetchedAt < DIRECT_AUDIO_TTL) {
-      return cached;
+  function parseStreamExpiry(url) {
+    try {
+      const expire = Number(new URL(url).searchParams.get("expire"));
+      return Number.isFinite(expire) && expire > 0 ? expire * 1000 : 0;
+    } catch {
+      return 0;
     }
-    const failedUntil = directAudioFailures.get(videoId) || 0;
-    if (Date.now() < failedUntil) return null;
+  }
 
-    const tryInstance = async (baseUrl) => {
-      // local=true returns proxied stream URLs on the instance host. Those are
-      // CORS/first-byte friendly, support range requests, and avoid the
-      // googlevideo IP-mismatch 403s that made direct audio flaky.
-      let data = null;
-      let lastError = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          data = await fetchJsonWithTimeout(
-            `${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}?local=true`,
-            8000
-          );
-          break;
-        } catch (error) {
-          lastError = error;
-          if (attempt === 0) await new Promise((r) => setTimeout(r, 500));
+  function streamEntryValid(entry) {
+    if (!entry?.url) return false;
+    const expireAt = Number(entry.expireAt) || 0;
+    // Refresh a little before the signed URL dies so a track that is paused
+    // for a while still resumes cleanly.
+    if (expireAt) return Date.now() < expireAt - 5 * 60 * 1000;
+    return Date.now() - Number(entry.fetchedAt || 0) < DIRECT_AUDIO_TTL;
+  }
+
+  // Older cache entries predate the `proxied` flag; infer it from the host so
+  // a restored URL still lands on the right element.
+  function streamIsProxied(info) {
+    if (!info) return false;
+    if (typeof info.proxied === "boolean") return info.proxied;
+    try {
+      return !/googlevideo\.com$/i.test(new URL(info.url).hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  function invidiousInstances() {
+    const now = Date.now();
+    const list = INVIDIOUS_INSTANCES.filter((base) => (invidiousRest.get(base) || 0) <= now);
+    try {
+      const cached = JSON.parse(localStorage.getItem(STORAGE_INVIDIOUS) || "null");
+      if (cached && Date.now() - (cached.at || 0) < INVIDIOUS_DISCOVERY_TTL) {
+        for (const host of cached.hosts || []) {
+          if (host && !list.includes(host) && (invidiousRest.get(host) || 0) <= now) list.push(host);
         }
       }
-      if (!data) throw lastError || new Error("No video data");
+    } catch {}
+    return list;
+  }
 
-      const fmts = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
-      const audios = fmts
+  let invidiousDiscoveryAt = 0;
+  function discoverInvidiousInstances() {
+    if (Date.now() - invidiousDiscoveryAt < 30 * 60 * 1000) return;
+    invidiousDiscoveryAt = Date.now();
+    void fetchJsonWithTimeout("https://api.invidious.io/instances.json", 6000)
+      .then((rows) => {
+        if (!Array.isArray(rows)) return;
+        const hosts = rows
+          .filter(
+            (row) =>
+              Array.isArray(row) && row[1]?.type === "https" && row[1]?.api && row[1]?.cors
+          )
+          .map((row) => String(row[1].uri || "").replace(/\/+$/, ""))
+          .filter(Boolean);
+        if (!hosts.length) return;
+        try {
+          localStorage.setItem(STORAGE_INVIDIOUS, JSON.stringify({ at: Date.now(), hosts }));
+        } catch {}
+      })
+      .catch(() => {});
+  }
+
+  // One media lookup at a time: the public instance runs on a small database
+  // pool, and firing the play plus two prefetches at once made it answer
+  // "Could not check out a connection" and then time out for everyone.
+  let streamResolveChain = Promise.resolve();
+  let streamResolveActive = 0;
+  function queueStreamResolve(task) {
+    const run = streamResolveChain.then(task, task);
+    streamResolveActive++;
+    const done = () => {
+      streamResolveActive = Math.max(0, streamResolveActive - 1);
+    };
+    run.then(done, done);
+    streamResolveChain = run.catch(() => {});
+    return run;
+  }
+
+  async function resolveDirectAudioStream(videoId, options = {}) {
+    const background = Boolean(options.background);
+    const cached = directAudioCache.get(videoId);
+    debugLog("resolve", { videoId, cached: Boolean(cached), instances: invidiousInstances().length });
+    if (cached && streamEntryValid(cached)) {
+      // A cached URL proves its host was healthy recently; remember that so a
+      // slow prefetch cannot bench a working instance.
+      try {
+        invidiousOkAt.set(new URL(cached.url).origin, Date.now());
+      } catch {}
+      return cached;
+    }
+    if (cached) directAudioCache.delete(videoId);
+
+    const failedUntil = directAudioFailures.get(videoId) || 0;
+    if (Date.now() < failedUntil) return null;
+    // Every instance resting means there is no working backend right now; fail
+    // instantly so the YouTube embed takes over instead of leaving silence.
+    if (!invidiousInstances().length) return null;
+
+    const fromInstance = async (baseUrl, local) => {
+      // local=true asks the instance to proxy the media: CORS-clean and
+      // range-friendly, but many instances answer 403 or 500 today. The plain
+      // call returns signed googlevideo URLs, which the browser can play
+      // natively as long as the element does not request CORS.
+      const data = await fetchJsonWithTimeout(
+        `${baseUrl}/api/v1/videos/${encodeURIComponent(videoId)}${local ? "?local=true" : ""}`,
+        3000
+      );
+      const formats = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
+      const audios = formats
         .filter((f) => f?.url && /audio\//i.test(String(f.type || f.mimeType || "")))
         .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-      const opus = audios.filter((f) => /webm|opus/i.test(String(f.type || f.mimeType || "")));
-      const picked = opus.find((f) => String(f.itag) === "251") || opus[0] || null;
-      if (!picked?.url) throw new Error("No audio stream");
+      if (!audios.length) {
+        // The host answered; this upload simply has no audio track here.
+        const error = new Error("No audio stream");
+        error.status = 200;
+        throw error;
+      }
+      // YouTube's best music audio is Opus itag 251 (~160 kbps VBR). Never
+      // upsample: take the highest genuine bitrate the upload offers.
+      const picked =
+        audios.find(
+          (f) => String(f.itag) === "251" && /opus/i.test(String(f.type || f.mimeType || ""))
+        ) || audios[0];
+      const expireAt = parseStreamExpiry(picked.url);
+      // Invidious caches video metadata, so it can hand back an already-dead
+      // signed URL. Reject it here so callers try a fresh instance instead of
+      // failing later in the media element.
+      if (expireAt && expireAt < Date.now() + 30 * 1000) {
+        const error = new Error("Expired stream URL");
+        error.status = 200;
+        throw error;
+      }
+      let proxied = Boolean(local);
+      try {
+        // Trust the URL over the flag: some instances return googlevideo links
+        // even when a proxy was requested.
+        proxied = !/googlevideo\.com$/i.test(new URL(picked.url).hostname);
+      } catch {}
       return {
+        videoId,
         url: picked.url,
         mime: String(picked.type || picked.mimeType || ""),
+        itag: String(picked.itag || ""),
         duration: Number(data?.lengthSeconds) || 0,
         loudnessDb: typeof data?.loudnessDb === "number" ? data.loudnessDb : null,
         bitrate: Number(picked.bitrate) || 0,
         contentLength: Number(picked.contentLength) || 0,
         fetchedAt: Date.now(),
+        expireAt,
+        proxied,
       };
     };
 
+    const attemptInstance = async (baseUrl) => {
+      let lastError = null;
+      // Proxied first: the instance serves the bytes itself, so the URL is
+      // bound to the instance (not our IP), carries CORS headers, supports
+      // ranges and lets the loudness graph read the samples. Direct
+      // googlevideo links are signed for the instance's IP and stall or 403
+      // intermittently, so they are only a fallback.
+      for (const local of [true, false]) {
+        try {
+          const result = await fromInstance(baseUrl, local);
+          invidiousRest.delete(baseUrl);
+          invidiousOkAt.set(baseUrl, Date.now());
+          invidiousFailCount.delete(baseUrl);
+          return result;
+        } catch (error) {
+          lastError = error;
+          // A timeout means the host did not answer at all. The plain call
+          // would hit the same dead host, so skip it: waiting twice used to
+          // cost six seconds before the embed could start.
+          if (error?.name === "AbortError") break;
+          // The host answered but has no proxied media for this video; the
+          // plain call may still return playable links.
+          if (local) continue;
+        }
+      }
+      // A host that does not answer is benched with a growing rest so a long
+      // outage stops costing every play a timeout. A host that answers but
+      // fails on individual videos is only benched after repeated failures:
+      // one broken upload does not mean the instance is down.
+      const fails = (invidiousFailCount.get(baseUrl) || 0) + 1;
+      invidiousFailCount.set(baseUrl, fails);
+      // A host that answered a moment ago is slow, not dead. Benching it after
+      // one slow prefetch used to silence playback for a whole minute.
+      const recentlyOk = Date.now() - (invidiousOkAt.get(baseUrl) || 0) < 2 * 60 * 1000;
+      // A failed prefetch says nothing about the host: the next track may be a
+      // video it simply cannot serve. Only a foreground play may bench it.
+      if (!background && !lastError?.status && !recentlyOk) {
+        const wait = Math.min(INVIDIOUS_REST_MS * Math.pow(3, fails - 1), 30 * 60 * 1000);
+        invidiousRest.set(baseUrl, Date.now() + wait);
+        debugLog("stream host rest", { baseUrl, fails, waitMs: wait });
+      } else if (!background && lastError?.status && fails >= 3) {
+        invidiousRest.set(baseUrl, Date.now() + INVIDIOUS_REST_MS);
+      }
+      throw lastError || new Error("No video data");
+    };
+
     try {
-      const res = await Promise.any(INVIDIOUS_INSTANCES.map((inst) => tryInstance(inst)));
+      const res = await queueStreamResolve(() =>
+        Promise.any(invidiousInstances().map(attemptInstance))
+      );
       directAudioCache.set(videoId, res);
       saveDirectAudioCache();
       return res;
     } catch {
+      discoverInvidiousInstances();
       directAudioFailures.set(videoId, Date.now() + DIRECT_AUDIO_FAIL_TTL);
       return null;
     }
@@ -2518,24 +3929,66 @@
     }
   }
 
+  let lastAudioFailAt = 0;
   function failAudioStream(reason) {
-    debugLog("fail", { reason, playbackMode, t: ytCurrentTime, hasSession: Boolean(activeSession) });
+    debugLog("fail", {
+      reason,
+      engine: audioEngineMode,
+      playbackMode,
+      t: ytCurrentTime,
+    });
     if (!activeSession || playbackMode !== "audio") return;
+    const now = Date.now();
+    // A single network hiccup fires several error events; act once.
+    if (now - lastAudioFailAt < 900) return;
+    lastAudioFailAt = now;
+
     const cand = activeSession.candidates?.[activeSession.candIndex];
+    if (!cand?.videoId) {
+      switchCandidate(1);
+      return;
+    }
+
+    const stage = streamRetryStage.get(cand.videoId) || 0;
     const at = Math.floor(ytCurrentTime || pendingStartSec || 0);
+    if (stage >= 2) {
+      loadNoCookieIframe(cand, at);
+      return;
+    }
+    streamRetryStage.set(cand.videoId, stage + 1);
+
+    const seq = ++audioLoadSeq;
+    resetAudioStream();
+    stopLoudnessMeter();
     // "No seek cluster" is a structural limitation of the file, not a broken
-    // stream: keep the cached stream so later seeks can still use the engine.
-    if (cand?.videoId && reason !== "No seek cluster") {
-      directAudioFailures.set(cand.videoId, Date.now() + 10 * 60 * 1000);
+    // stream: keep the cached URL so later seeks can still use the engine.
+    if (reason !== "No seek cluster") {
       directAudioCache.delete(cand.videoId);
+      directAudioFailures.delete(cand.videoId);
       saveDirectAudioCache();
     }
-    resetAudioStream();
-    if (cand) {
-      loadNoCookieIframe(cand, at);
-    } else {
-      switchCandidate(1);
-    }
+
+    void (async () => {
+      const info = await resolveDirectAudioStream(cand.videoId).catch(() => null);
+      if (seq !== audioLoadSeq || !activeSession) return;
+      if (!info) {
+        loadNoCookieIframe(cand, at);
+        return;
+      }
+      // A direct stream cannot use the chunked engine, so a second failure
+      // means the upload itself is unusable here.
+      if (!streamIsProxied(info) && stage > 0) {
+        loadNoCookieIframe(cand, at);
+        return;
+      }
+      // First retry: refresh the signed URL and try the fast native engine
+      // again. Second retry: fall back to the chunked MediaSource engine.
+      if (stage === 0) {
+        void startNativeAudio(info, at, seq).catch(() => failAudioStream("Native retry failed"));
+        return;
+      }
+      void startChunkedAudio(info, at, seq).catch(() => failAudioStream("Chunked retry failed"));
+    })();
   }
 
   async function pumpAudioChunks(stream, seq) {
@@ -2605,6 +4058,19 @@
     debugLog("start", { startAt, seq, url: String(streamInfo.url).slice(0, 60) });
     const a = ensureAudioEl();
     resetAudioStream();
+    audioEngineMode = "mse";
+    nativeStreamRestored = false;
+    stopLoudnessMeter();
+    // The chunked engine only understands WebM/Opus (it parses clusters).
+    // Anything else is handed to the iframe path instead of corrupting audio.
+    if (streamInfo.mime && !/webm|opus/i.test(streamInfo.mime)) {
+      throw new Error("Unsupported MSE container");
+    }
+    // MediaSource needs a CORS-readable body; a direct googlevideo URL cannot
+    // be fetched at all, so this engine can only serve proxied streams.
+    if (!streamIsProxied(streamInfo)) {
+      throw new Error("Direct stream cannot be chunked");
+    }
     try {
       a.pause();
     } catch {}
@@ -2825,6 +4291,10 @@
       } catch {}
     }
     syncSpotifyVolumeToYt(true);
+    resumeAudioGraph();
+    startLoudnessMeter(
+      activeSession?.candidates?.[activeSession.candIndex]?.videoId || streamInfo.videoId
+    );
     if (ytPlaying) {
       void a.play().catch(() => {});
     }
@@ -2862,11 +4332,338 @@
   }
 
 
-  function ensureAudioEl() {
-    if (audioEl) return audioEl;
+  function clampLoudnessGain(db) {
+    return Math.min(NORMALIZE_MAX_BOOST_DB, Math.max(NORMALIZE_MAX_CUT_DB, db));
+  }
+
+  function ensureAudioGraph() {
+    if (audioGraphFailed) return null;
+    if (audioGraph) return audioGraph;
+    // A non-CORS element cannot feed a graph; it plays straight to the output.
+    if (!audioEl || !audioElCors) return null;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) {
+        audioGraphFailed = true;
+        return null;
+      }
+      const ctx = new Ctx();
+      const source = ctx.createMediaElementSource(audioEl);
+      // BS.1770-style K-weighting. Measurement only.
+      const shelf = ctx.createBiquadFilter();
+      shelf.type = "highshelf";
+      shelf.frequency.value = 1500;
+      shelf.gain.value = 4;
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = "highpass";
+      highpass.frequency.value = 38;
+      highpass.Q.value = 0.5;
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = 0;
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      // Safety limiter after the gain so normalisation boosts can never clip.
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.5;
+      limiter.knee.value = 3;
+      limiter.ratio.value = 12;
+      limiter.attack.value = 0.004;
+      limiter.release.value = 0.25;
+      source.connect(shelf);
+      shelf.connect(highpass);
+      highpass.connect(analyser);
+      highpass.connect(gain);
+      gain.connect(limiter);
+      limiter.connect(ctx.destination);
+      audioGraph = { ctx, source, gain, limiter, analyser, buf: new Float32Array(analyser.fftSize) };
+      debugLog("audio graph ready", { rate: ctx.sampleRate });
+      return audioGraph;
+    } catch (error) {
+      debugLog("audio graph failed", { error: String(error) });
+      audioGraphFailed = true;
+      audioGraph = null;
+      return null;
+    }
+  }
+
+  function resumeAudioGraph() {
+    const graph = ensureAudioGraph();
+    if (!graph) return;
+    if (graph.ctx.state === "suspended") {
+      void graph.ctx.resume().catch(() => {});
+    }
+  }
+
+  function destroyAudioGraph() {
+    const graph = audioGraph;
+    audioGraph = null;
+    if (!graph) return;
+    try {
+      graph.source.disconnect();
+    } catch {}
+    try {
+      void graph.ctx.close();
+    } catch {}
+  }
+
+  function applyOutputGain(force = false, tau = 0.1) {
+    if (!audioEl) return;
+    refreshSpotifyNormSettings();
+    let rawFrac = 0.54;
+    let muted = false;
+    try {
+      const v = Spicetify?.Player?.getVolume?.();
+      if (typeof v === "number" && Number.isFinite(v)) rawFrac = v;
+      muted = Boolean(Spicetify?.Player?.getMute?.());
+    } catch {}
+
+    const isMutedNow = muted || rawFrac <= 0;
+    const sliderGain = rawFrac <= 0 ? 0 : Math.pow(rawFrac, 2);
+    // Track gain is only meaningful when the meter can measure this element;
+    // a direct (non-CORS) stream is played at the slider level alone.
+    const trackGain = audioElCors && spotifyNormEnabled ? Math.pow(10, loudnessGainDb / 20) : 1;
+    const target = isMutedNow ? 0 : Math.max(0, Math.min(2, sliderGain * trackGain));
+
+    const graph = ensureAudioGraph();
+    if (graph) {
+      const now = graph.ctx.currentTime;
+      if (force) {
+        try {
+          graph.gain.gain.cancelScheduledValues(now);
+        } catch {}
+      }
+      graph.gain.gain.setTargetAtTime(target, now, force ? 0.02 : tau);
+      audioEl.volume = 1;
+    } else {
+      audioEl.volume = Math.min(1, target);
+    }
+    audioEl.muted = isMutedNow;
+    lastMuted = isMutedNow;
+    lastVolume = Math.round(target * 100);
+  }
+
+  function loadLoudnessCache() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE_LOUDNESS) || "{}");
+      for (const [videoId, entry] of Object.entries(raw || {})) {
+        if (entry && Number.isFinite(entry.db)) loudnessCache.set(videoId, entry);
+      }
+    } catch {}
+  }
+
+  function saveLoudnessCache() {
+    try {
+      const entries = [...loudnessCache.entries()]
+        .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
+        .slice(0, 300);
+      localStorage.setItem(STORAGE_LOUDNESS, JSON.stringify(Object.fromEntries(entries)));
+    } catch {}
+  }
+
+  function stopLoudnessMeter() {
+    if (loudnessTimer) clearInterval(loudnessTimer);
+    loudnessTimer = null;
+    loudnessMeter = null;
+    loudnessGainDb = 0;
+  }
+
+  function normalizeTargetDb() {
+    if (!spotifyNormEnabled) return 0;
+    // Mirror Spotify's three normalisation levels: quiet, normal, loud.
+    if (spotifyNormLevel === 0) return NORMALIZE_TARGET_DB - 4;
+    if (spotifyNormLevel === 2) return NORMALIZE_TARGET_DB + 3;
+    return NORMALIZE_TARGET_DB;
+  }
+
+  function startLoudnessMeter(videoId) {
+    stopLoudnessMeter();
+    if (!videoId) return;
+    const cached = loudnessCache.get(videoId);
+    let initial = 0;
+    if (cached && Number.isFinite(cached.db)) {
+      initial = clampLoudnessGain(normalizeTargetDb() - cached.db);
+    } else if (typeof currentLoudnessDb === "number" && Number.isFinite(currentLoudnessDb)) {
+      // YouTube exposes a coarse track loudness for many uploads; use it as
+      // an opening estimate until our own meter settles.
+      initial = clampLoudnessGain(0 - currentLoudnessDb);
+    }
+    loudnessGainDb = initial;
+    loudnessMeter = {
+      videoId,
+      dbBlocks: [],
+      lastUpdateAt: 0,
+      silentSince: 0,
+      startedAt: Date.now(),
+    };
+    applyOutputGain(true, 0.02);
+    loudnessTimer = setInterval(sampleLoudness, LOUDNESS_BLOCK_MS);
+  }
+
+  function sampleLoudness() {
+    const graph = audioGraph;
+    const meter = loudnessMeter;
+    if (!graph || !meter || !audioEl || audioEl.paused || playbackMode !== "audio") return;
+    graph.analyser.getFloatTimeDomainData(graph.buf);
+    let sum = 0;
+    for (let i = 0; i < graph.buf.length; i++) sum += graph.buf[i] * graph.buf[i];
+    const meanSquare = sum / graph.buf.length;
+    const now = Date.now();
+
+    // A CORS-tainted media source feeds silence through Web Audio without any
+    // error event. Detect that and drop back to plain element volume.
+    if (meanSquare < 1e-10) {
+      if (!meter.silentSince) meter.silentSince = now;
+      else if (now - meter.silentSince > 2600 && audioEl.currentTime > 1.2 && !audioEl.muted) {
+        switchToElementOnly("silent graph");
+      }
+      return;
+    }
+    meter.silentSince = 0;
+
+    const db = 10 * Math.log10(Math.max(meanSquare, 1e-12));
+    if (db < -70) return;
+    meter.dbBlocks.push(db);
+    if (meter.dbBlocks.length > 600) meter.dbBlocks.shift();
+    if (meter.dbBlocks.length < 10) return;
+    if (now - meter.lastUpdateAt < 2000) return;
+    meter.lastUpdateAt = now;
+
+    const mean = meter.dbBlocks.reduce((a, b) => a + b, 0) / meter.dbBlocks.length;
+    const gated = meter.dbBlocks.filter((v) => v > mean - 10);
+    const measured = gated.reduce((a, b) => a + b, 0) / Math.max(1, gated.length);
+    const nextDb = clampLoudnessGain(normalizeTargetDb() - measured);
+    if (Math.abs(nextDb - loudnessGainDb) < 0.7) return;
+    loudnessGainDb = nextDb;
+    applyOutputGain(false, 0.35);
+    loudnessCache.set(meter.videoId, { db: measured, at: now });
+    saveLoudnessCache();
+    debugLog("loudness", {
+      measured: Math.round(measured * 10) / 10,
+      gainDb: Math.round(nextDb * 10) / 10,
+      blocks: meter.dbBlocks.length,
+    });
+  }
+
+  function switchToElementOnly(reason) {
+    if (audioGraphFailed) return;
+    debugLog("graph fallback", { reason });
+    audioGraphFailed = true;
+    stopLoudnessMeter();
+    destroyAudioGraph();
+    const at = Math.max(0, Number(audioEl?.currentTime) || 0);
+    const wasPlaying = Boolean(audioEl && !audioEl.paused);
+    try {
+      audioEl?.pause();
+      audioEl?.removeAttribute("src");
+      audioEl?.load();
+      audioEl?.remove();
+    } catch {}
+    audioEl = null;
+    ensureAudioEl(false);
+    ytPlaying = wasPlaying;
+    pendingStartSec = at;
+    const cand = activeSession?.candidates?.[activeSession.candIndex];
+    if (cand) {
+      loadYouTubeCandidate(cand);
+    } else {
+      syncSpotifyVolumeToYt(true);
+    }
+  }
+
+  async function startNativeAudio(streamInfo, startAt, seq) {
+    // A proxied URL is CORS-clean and can feed the loudness graph. A direct
+    // googlevideo URL must stay a plain element.
+    const a = ensureAudioEl(streamIsProxied(streamInfo));
+    resetAudioStream();
+    audioEngineMode = "native";
+    // The meter belongs to the previous element; it is restarted below only
+    // when this element can feed the graph.
+    stopLoudnessMeter();
+    nativeStreamRestored = Boolean(streamInfo.restored);
+    try {
+      a.pause();
+    } catch {}
+    ytReady = false;
+    loadStartedAt = Date.now();
+    lastProgressAdvanceAt = Date.now();
+    pendingStartSec = 0;
+    a.src = streamInfo.url;
+    a.load();
+
+    // A URL restored from the last run is only a guess: the host may have
+    // rotated it out. Give it a short window and hand over to the embed
+    // instead of leaving the user in silence for seconds.
+    const metadataWaitMs = streamInfo.restored ? 2500 : 6000;
+    const loaded = await Promise.race([
+      new Promise((resolve) =>
+        a.addEventListener("loadedmetadata", () => resolve(true), { once: true })
+      ),
+      new Promise((resolve) => setTimeout(() => resolve(false), metadataWaitMs)),
+    ]);
+    if (seq !== audioLoadSeq || !activeSession) return;
+    if (!loaded) throw new Error("Native audio did not load");
+    playMark("metadata");
+
+    const resumeAt = Math.max(0, Number(startAt) || 0);
+    const duration =
+      Number.isFinite(a.duration) && a.duration > 0 ? a.duration : Number(streamInfo.duration) || 0;
+    if (duration > 0) ytDuration = duration;
+    if (resumeAt > 0.4) {
+      try {
+        a.currentTime = Math.min(duration || resumeAt, resumeAt);
+      } catch {}
+    }
+    ytCurrentTime = resumeAt;
+    lastClockBaseSec = resumeAt;
+    lastClockBaseAt = Date.now();
+    lastProgressAdvanceAt = Date.now();
+    seekLockUntil = Date.now() + 400;
+    syncSpotifyVolumeToYt(true);
+    if (audioElCors) {
+      // Loudness normalisation needs to read the samples, which a direct
+      // googlevideo stream does not allow.
+      resumeAudioGraph();
+      startLoudnessMeter(
+        streamInfo.videoId || activeSession?.candidates?.[activeSession.candIndex]?.videoId
+      );
+    }
+    if (ytPlaying) {
+      try {
+        await a.play();
+      } catch {}
+    }
+    debugLog("native started", {
+      resumeAt,
+      duration,
+      itag: streamInfo.itag,
+      bitrate: streamInfo.bitrate,
+    });
+  }
+
+  function ensureAudioEl(cors = true) {
+    if (audioEl && audioElCors === cors) return audioEl;
+    if (audioEl) {
+      // Reusing an element across modes is unsafe: a CORS element stays bound
+      // to its audio graph, and a plain element cannot feed one.
+      try {
+        audioEl.pause();
+        audioEl.removeAttribute("src");
+        audioEl.load();
+        audioEl.remove();
+      } catch {}
+      audioEl = null;
+      // The old graph is bound to the element just removed; a stale graph
+      // would leave the replacement element silent.
+      destroyAudioGraph();
+    }
     const a = document.createElement("audio");
     a.preload = "auto";
     a.style.display = "none";
+    // Direct googlevideo URLs carry no Access-Control-Allow-Origin header, so
+    // asking for CORS makes the element refuse them outright.
+    if (cors) a.crossOrigin = "anonymous";
+    audioElCors = cors;
 
     a.addEventListener("loadedmetadata", () => {
       if (playbackMode !== "audio" || !activeSession) return;
@@ -2888,6 +4685,7 @@
       if (playbackMode !== "audio" || !activeSession) return;
       ytReady = true;
       lastProgressAdvanceAt = Date.now();
+      resumeAudioGraph();
       syncSpotifyVolumeToYt(true);
       if (ytPlaying && a.paused) {
         void a.play().catch(() => {
@@ -2904,8 +4702,16 @@
         a.pause();
         return;
       }
+      resumeAudioGraph();
       ytPlaying = true;
       lastProgressAdvanceAt = Date.now();
+      const playingCand = activeSession?.candidates?.[activeSession.candIndex];
+      if (playingCand?.videoId) streamRetryStage.delete(playingCand.videoId);
+      playMark("playing");
+      playTimelineDump();
+      // Kick off prefetch of the next unavailable track as soon as this one
+      // is audible, instead of waiting for the queue UI to know the context.
+      prefetchUpcomingUnavailable(true);
       pauseNativeSpotify();
       updatePlayButtonUi();
       refreshRowActiveStates();
@@ -2923,8 +4729,7 @@
       lastClockBaseAt = now;
       updateProgressUi();
       persistLastSession(false);
-      if (ytReady && ytPlaying && a.currentTime >= 2 && activeSession && !activeSession._prefetchedNext) {
-        activeSession._prefetchedNext = true;
+      if (ytReady && ytPlaying && a.currentTime >= 1.5 && activeSession) {
         prefetchUpcomingUnavailable();
       }
     });
@@ -3083,20 +4888,23 @@
         failAudioStream("Audio stream startup timed out");
         return;
       }
-      // The instance lookup itself can be slow (rate limiting). A few short
-      // extensions beat dropping straight to the ad-prone iframe.
-      if (!resolveSettled && !hasActiveEngine() && resolveWaits < 2) {
+      // The instance lookup itself can be slow (rate limiting). One short
+      // extension gives a healthy backend the chance to answer before the
+      // ad-prone embed takes over.
+      if (!resolveSettled && !hasActiveEngine() && resolveWaits < 1) {
         resolveWaits++;
-        audioResolveTimer = setTimeout(onResolveTimeout, 3000);
+        audioResolveTimer = setTimeout(onResolveTimeout, 1500);
         return;
       }
       if (hasActiveEngine()) return;
+      if (ytFrame) return;
       loadNoCookieIframe(cand, startAt);
-    }, 3500);
+    }, 1500);
 
     void resolveDirectAudioStream(cand.videoId)
       .then((streamInfo) => {
         resolveSettled = true;
+        playMark("stream");
         if (mySeq !== audioLoadSeq || !activeSession) return;
         if (activeSession.candidates?.[activeSession.candIndex]?.videoId !== cand.videoId) return;
         if (ytFrame) return; // Iframe fallback already took over
@@ -3104,6 +4912,7 @@
         audioResolveTimer = null;
 
         if (!streamInfo?.url) {
+          if (ytFrame) return; // Embed already took over; do not restart it.
           loadNoCookieIframe(cand, startAt);
           return;
         }
@@ -3116,11 +4925,32 @@
         volumeSyncTimer = setInterval(() => syncSpotifyVolumeToYt(false), 250);
         startProgressWatchdog();
 
-        void startChunkedAudio(streamInfo, startAt, mySeq).catch((error) => {
+        // Native streaming is the fast path: one URL, the browser handles
+        // buffering and range seeks itself. MediaSource remains the fallback
+        // for sources the element dislikes.
+        void startNativeAudio(streamInfo, startAt, mySeq).catch((error) => {
           if (mySeq !== audioLoadSeq || !activeSession) return;
-          failAudioStream(
-            error?.message === "No seek cluster" ? "No seek cluster" : "Chunked audio failed"
-          );
+          debugLog("native failed", { error: String(error?.message || error) });
+          // A restored URL that will not load is the problem, not the engine:
+          // drop it and let the embed play instead of spending more seconds on
+          // a second engine pointed at the same dead URL.
+          if (streamInfo.restored) {
+            directAudioCache.delete(cand.videoId);
+            saveDirectAudioCache();
+            loadNoCookieIframe(cand, startAt);
+            return;
+          }
+          // MediaSource cannot read a direct googlevideo URL, so the chunked
+          // retry would only waste another start-up window.
+          if (!streamIsProxied(streamInfo)) {
+            loadNoCookieIframe(cand, startAt);
+            return;
+          }
+          void startChunkedAudio(streamInfo, startAt, mySeq).catch(() => {
+            if (mySeq !== audioLoadSeq || !activeSession) return;
+            audioEngineMode = "mse";
+            failAudioStream("Chunked audio failed");
+          });
         });
       })
       .catch(() => {
@@ -3147,9 +4977,11 @@
       return;
     }
     activeSession.candIndex = next;
+    const nextCand = activeSession.candidates[next];
+    if (nextCand?.videoId) streamRetryStage.delete(nextCand.videoId);
     pendingStartSec = ytCurrentTime > 2 ? Math.floor(ytCurrentTime) : 0;
     pauseNativeSpotify();
-    loadYouTubeCandidate(activeSession.candidates[next]);
+    loadYouTubeCandidate(nextCand);
   }
 
   function handleYouTubeMessage(ev) {
@@ -3633,6 +5465,7 @@
     mirrors.title.textContent = meta.name || "Loading…";
     renderArtistLinks(mirrors.artists, meta);
     updateSaveButtonUi(Boolean(meta.saved));
+    syncMediaSession(meta);
     document.body.classList.add("pu-active-bar");
 
     const startSec = Math.max(0, Number(opts.currentTime) || 0);
@@ -3662,26 +5495,84 @@
     return true;
   }
 
+  // A second, silent element warms the browser's media cache for the next
+  // track's stream URL. When playback switches, the real element then reads
+  // the header and first seconds from cache instead of a cold connection.
+  const preloadEls = [];
+  function prefetchMediaCache(streamInfo) {
+    if (!streamInfo?.url) return;
+    try {
+      if (preloadEls.some((el) => el.src === streamInfo.url)) return;
+      const el = document.createElement("audio");
+      el.preload = "auto";
+      el.muted = true;
+      el.style.display = "none";
+      const stopWhenBuffered = () => {
+        try {
+          if (el.buffered.length && el.buffered.end(el.buffered.length - 1) >= 12) {
+            el.pause();
+          }
+        } catch {}
+      };
+      el.addEventListener("progress", stopWhenBuffered);
+      el.addEventListener("loadeddata", stopWhenBuffered);
+      el.src = streamInfo.url;
+      el.load();
+      preloadEls.push(el);
+      document.body.appendChild(el);
+      while (preloadEls.length > 2) {
+        const old = preloadEls.shift();
+        try {
+          old.pause();
+          old.removeAttribute("src");
+          old.load();
+          old.remove();
+        } catch {}
+      }
+    } catch {}
+  }
+
+  function clearPreloadEls() {
+    while (preloadEls.length) {
+      const el = preloadEls.pop();
+      try {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+        el.remove();
+      } catch {}
+    }
+  }
+
   let prefetchInFlight = false;
-  function prefetchUpcomingUnavailable() {
+  let lastPrefetchAt = 0;
+  function prefetchUpcomingUnavailable(force = false) {
     if (prefetchInFlight) return;
+    if (!force && Date.now() - lastPrefetchAt < 8000) return;
     const qState = getActiveQueueState();
     if (!qState?.contextUri) return;
-    const ctx = contextTrackCache.get(qState.contextUri);
-    if (!ctx?.items?.length) return;
-    const curPos = resolveCurrentPosition(ctx.items, qState.uri, qState.index);
-    if (curPos < 0) return;
-
-    const upcomingUnavail = ctx.items
-      .slice(curPos + 1, curPos + 15)
-      .filter((it) => isItemUnplayable(it) && isTrackUri(it.uri))
-      .slice(0, 1);
-    if (!upcomingUnavail.length) return;
-
+    lastPrefetchAt = Date.now();
     prefetchInFlight = true;
     void (async () => {
       try {
+        const ctxUri = normalizeContextUri(qState.contextUri);
+        let ctx = contextTrackCache.get(ctxUri);
+        // The context list is only populated lazily, so a fresh play would
+        // otherwise skip prefetching forever. Fetch it once and retry.
+        if (!ctx?.items?.length) {
+          ctx = await getContextTracks(ctxUri).catch(() => null);
+        }
+        if (!ctx?.items?.length) return;
+        const curPos = resolveCurrentPosition(ctx.items, qState.uri, qState.index);
+        if (curPos < 0) return;
+
+        const upcomingUnavail = ctx.items
+          .slice(curPos + 1, curPos + 15)
+          .filter((it) => isItemUnplayable(it) && isTrackUri(it.uri))
+          .slice(0, 2);
+
         for (const item of upcomingUnavail) {
+          if (!activeSession) return;
           const meta = {
             uri: item.uri,
             name: item.name,
@@ -3690,14 +5581,36 @@
           };
           const cands = await findYouTubeCandidates(meta).catch(() => []);
           const top = cands.find((c) => !failedVideoIds.has(c.videoId)) || cands[0];
-          if (top?.videoId) {
-            await resolveDirectAudioStream(top.videoId).catch(() => null);
-          }
+          if (!top?.videoId) continue;
+          const info = await resolveDirectAudioStream(top.videoId, { background: true }).catch(() => null);
+          if (info?.url) prefetchMediaCache(info);
         }
       } finally {
         prefetchInFlight = false;
       }
     })();
+  }
+
+  function syncMediaSession(meta) {
+    const ms = navigator.mediaSession;
+    if (!ms || !meta) return;
+    try {
+      const artwork = meta.cover
+        ? [{ src: meta.cover, sizes: "640x640", type: "image/jpeg" }]
+        : [];
+      ms.metadata = new MediaMetadata({
+        title: meta.name || "",
+        artist: (meta.artists || []).join(", "),
+        album: meta.album || "",
+        artwork,
+      });
+    } catch {}
+  }
+
+  function clearMediaSession() {
+    try {
+      if (navigator.mediaSession) navigator.mediaSession.metadata = null;
+    } catch {}
   }
 
   function updateSessionMetaInUi(meta) {
@@ -3710,11 +5623,24 @@
       renderArtistLinks(mirrors.artists, meta);
       updateSaveButtonUi(Boolean(meta.saved));
     }
+    syncMediaSession(meta);
     if (!ytDuration && meta.durationMs) {
       ytDuration = Math.round(meta.durationMs / 1000);
       updateProgressUi();
     }
     syncQueuePanel();
+  }
+
+  function warmCandidateStreams(candidates, fromIndex) {
+    // Never compete with the track that is starting right now.
+    if (streamResolveActive > 0) return;
+    for (let i = fromIndex + 1; i < Math.min(candidates.length, fromIndex + 3); i++) {
+      const videoId = candidates[i]?.videoId;
+      if (!videoId) continue;
+      if (directAudioCache.has(videoId)) continue;
+      if ((directAudioFailures.get(videoId) || 0) > Date.now()) continue;
+      void resolveDirectAudioStream(videoId, { background: true }).catch(() => {});
+    }
   }
 
   async function playTrackUri(uri, opts = {}) {
@@ -3727,6 +5653,8 @@
 
     pauseNativeSpotify();
     const reqId = ++playRequestSeq;
+    playTimelineStart();
+    playMark("request");
     pendingStartSec = 0;
     const inferred = inferContextForUri(uri);
     const contextUri = opts.contextUri || inferred.contextUri;
@@ -3754,17 +5682,22 @@
     }
 
     const candPromise = findYouTubeCandidates(meta).catch(() => []);
+    playMark("meta");
 
     const fastSpotifyAlt = Promise.race([
       findPlayableSpotifyMatch(meta).catch(() => null),
       new Promise((resolve) => setTimeout(() => resolve(null), 450)),
-    ]);
+    ]).then((value) => {
+      playMark("spotify-alt");
+      return value;
+    });
 
     const [spotifyAlt, rawCandidates] = await Promise.all([
       fastSpotifyAlt,
       candPromise,
     ]);
     if (reqId !== playRequestSeq) return;
+    playMark("candidates");
 
     if (spotifyAlt?.uri) {
       stopPlayback();
@@ -3787,6 +5720,7 @@
     activeSession.candidates = usable;
     activeSession.candIndex = 0;
     loadYouTubeCandidate(usable[0]);
+    warmCandidateStreams(usable, 0);
     persistLastSession(true);
   }
 
@@ -4523,12 +6457,124 @@
       if (document.visibilityState === "hidden") persistLastSession(true);
     });
 
+    // Warm the embed origin while Spotify is idle. When the direct-audio host
+    // is down the embed is the fallback, and DNS + TLS to YouTube used to be
+    // part of its start-up time.
+    for (const href of ["https://www.youtube-nocookie.com", "https://www.youtube.com"]) {
+      try {
+        const link = document.createElement("link");
+        link.rel = "preconnect";
+        link.href = href;
+        link.crossOrigin = "";
+        document.head.appendChild(link);
+      } catch {}
+    }
+
     attachDomListeners();
     registerContextMenu();
     attachPlayerAndRouteSync();
     loadDirectAudioCache();
+    loadLoudnessCache();
+    void loadPersistedStreamCache();
     void restoreLastSessionOnStartup();
     console.log(`[play-unavailable] v${VERSION} loaded`);
+    const debugHooks = Boolean(window.__PU_DEBUG) || (() => {
+      try {
+        return localStorage.getItem("pu:debug") === "1";
+      } catch {
+        return false;
+      }
+    })();
+    if (debugHooks) {
+      window.__puMatch = { findYouTubeCandidates, scoreYouTubeCandidate, cleanTitleForQuery, normalizeText };
+      window.__puRank = {
+        isThemeTrack,
+        isThemeCoverUpload,
+        isClipUpload,
+        isSongUpload,
+        isWrongVersionTitle,
+        titleMatchesTarget,
+        durationNearTarget,
+        hasThemeContext,
+        isOfficialThemeChannel,
+        isSpacetoonChannel,
+        isTarekChannel,
+        pickFirstListSong,
+        pickAuthoritativeSong,
+        extraThemeTitleWords,
+        isLiveVersionTitle,
+        targetAsksForLive,
+        CLIP_MARKERS,
+      };
+      window.__puEngine = () => ({
+        mode: audioEngineMode,
+        corsEl: audioElCors,
+        proxied: audioStream ? streamIsProxied(audioStream.info) : null,
+        graph: Boolean(audioGraph),
+        graphFailed: audioGraphFailed,
+        graphState: audioGraph?.ctx?.state || null,
+        lufsGainDb: Math.round(loudnessGainDb * 10) / 10,
+        lufsBlocks: loudnessMeter?.dbBlocks?.length || 0,
+        elVolume: audioEl?.volume ?? null,
+        elMuted: audioEl?.muted ?? null,
+        paused: audioEl?.paused ?? null,
+        currentTime: Number(audioEl?.currentTime || 0).toFixed(2),
+        duration: Number(audioEl?.duration || 0).toFixed(2),
+        readyState: audioEl?.readyState ?? null,
+        srcHost: (() => {
+          try {
+            return new URL(audioEl?.src || "").host;
+          } catch {
+            return null;
+          }
+        })(),
+        streams: directAudioCache.size,
+      });
+      window.__puDebug = {
+        clearCaches: async () => {
+          ytCandidateCache.clear();
+          directAudioCache.clear();
+          loudnessCache.clear();
+          directAudioFailures.clear();
+          streamRetryStage.clear();
+          try {
+            sessionStorage.removeItem(STORAGE_DIRECT_AUDIO);
+            localStorage.removeItem(STORAGE_LOUDNESS);
+          } catch {}
+          const cands = await idbDeletePrefix("cand11:");
+          await idbDeletePrefix("cand12:");
+          await idbDeletePrefix("cand13:");
+          await idbDeletePrefix("cand14:");
+          await idbDeletePrefix("streams10");
+          return { candidates: cands };
+        },
+        state: () => ({
+          mode: playbackMode,
+          ready: ytReady,
+          playing: ytPlaying,
+          confirmed: ytMainConfirmed,
+          currentTime: Math.round(ytCurrentTime * 100) / 100,
+          duration: Math.round(ytDuration * 100) / 100,
+          candidate: activeSession?.candidates?.[activeSession.candIndex]?.videoId || null,
+          track: activeSession?.meta?.name || null,
+          paused: userPaused,
+        }),
+        streams: () => [...directAudioCache.entries()].map(([id, s]) => ({
+          id,
+          itag: s.itag,
+          bitrate: s.bitrate,
+          expireIn: Math.round(((s.expireAt || 0) - Date.now()) / 1000),
+        })),
+        trackMeta: (uri) => getTrackMetadata(uri),
+        pickFirstListSong,
+        preloads: () =>
+          preloadEls.map((el) => ({
+            buffered: el.buffered?.length ? Math.round(el.buffered.end(el.buffered.length - 1)) : 0,
+            readyState: el.readyState,
+            same: el.src === (audioEl?.src || ""),
+          })),
+      };
+    }
   }
 
   void init();
