@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.16.0";
+  const VERSION = "1.16.1";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -330,6 +330,8 @@ let audioElCors = true;
   let lastMuted = null;
   let volumeSyncTimer = null;
   let listenPollTimer = null;
+  let pendingYtCommands = [];
+  let lastMuteHealAt = 0;
   let progressTickTimer = null;
   let lastManualActionAt = 0;
   let lastNativeTrack = null;
@@ -2870,6 +2872,15 @@ let audioElCors = true;
 
   function postYtCommand(func, args = []) {
     if (!ytFrame?.contentWindow) return;
+    // YouTube's embed throws inside its own message handler
+    // ("isExternalMethodAvailable is not a function") when a command arrives
+    // before the listening handshake completes. That leaves the player stuck
+    // muted and the watchdog eventually swaps a perfectly good video. Hold
+    // every command until onReady and flush it there instead.
+    if (playbackMode === "iframe" && !ytReady) {
+      if (pendingYtCommands.length < 24) pendingYtCommands.push({ func, args });
+      return;
+    }
     try {
       ytFrame.contentWindow.postMessage(
         JSON.stringify({ event: "command", func, args }),
@@ -2926,6 +2937,7 @@ let audioElCors = true;
     }
 
     if (!ytFrame) return;
+    if (!ytReady) return;
     if (!ytMainConfirmed) {
       // Hold the mute gate until the real video is confirmed; this is what
       // keeps pre-roll ads silent.
@@ -3335,6 +3347,7 @@ let audioElCors = true;
       ytFrame = null;
     }
     ytReady = false;
+    pendingYtCommands = [];
     lastYtState = -1;
   }
 
@@ -4759,6 +4772,7 @@ let audioElCors = true;
     const startAt = Math.max(0, Math.floor(startOverride !== null ? startOverride : pendingStartSec || 0));
     playbackMode = "iframe";
     ytReady = false;
+    pendingYtCommands = [];
     ytMainConfirmed = false;
     unconfirmedSince = Date.now();
     lastUnconfirmedTime = -1;
@@ -4788,7 +4802,7 @@ let audioElCors = true;
     const startParam = startAt > 0 ? `&start=${startAt}` : "";
     ifr.src =
       `https://www.youtube-nocookie.com/embed/${encodeURIComponent(cand.videoId)}` +
-      `?autoplay=${ytPlaying ? "1" : "0"}&enablejsapi=1&playsinline=1&rel=0&vq=hd720${startParam}&origin=${encodeURIComponent(location.origin)}`;
+      `?autoplay=${ytPlaying ? "1" : "0"}&mute=1&enablejsapi=1&playsinline=1&rel=0&vq=hd720${startParam}&origin=${encodeURIComponent(location.origin)}`;
 
     let listenAttempts = 0;
     const sendListen = () => {
@@ -4801,11 +4815,9 @@ let audioElCors = true;
     };
 
     ifr.addEventListener("load", () => {
-      // Mute before any media can start: if YouTube serves an ad, its audio
-      // must never leak. We only unmute once the real video is confirmed.
-      try {
-        ifr.contentWindow?.postMessage(JSON.stringify({ event: "command", func: "mute", args: [] }), "*");
-      } catch {}
+      // The player starts muted through the URL (?mute=1), so no command has
+      // to race its initialization. The listening handshake is the only thing
+      // sent before onReady; everything else is queued by postYtCommand.
       sendListen();
       clearInterval(listenPollTimer);
       listenPollTimer = setInterval(() => {
@@ -5106,6 +5118,20 @@ let audioElCors = true;
       clearInterval(listenPollTimer);
       listenPollTimer = null;
       lastProgressAdvanceAt = Date.now();
+      debugLog("iframe ready", { videoId: curCand?.videoId });
+      // Flush commands queued while the handshake was still in flight.
+      const queued = pendingYtCommands;
+      pendingYtCommands = [];
+      for (const c of queued) {
+        try {
+          ytFrame?.contentWindow?.postMessage(
+            JSON.stringify({ event: "command", func: c.func, args: c.args }),
+            "*"
+          );
+        } catch {}
+      }
+      lastMuted = null;
+      lastVolume = -1;
       // Stay muted until the real video is confirmed; onReady fires for ads too.
       // If initialDelivery already confirmed the video, restore normal volume
       // instead of muting again.
@@ -5124,6 +5150,7 @@ let audioElCors = true;
 
     if (msg.event === "onError" || (msg.event === "infoDelivery" && msg.info?.errorCode)) {
       const badId = curCand?.videoId;
+      debugLog("iframe error", { videoId: badId, code: msg.info?.errorCode || msg.info });
       if (badId) failedVideoIds.add(badId);
       clearTimeout(errorFallbackTimer);
       errorFallbackTimer = setTimeout(() => switchCandidate(1), 220);
@@ -5173,6 +5200,20 @@ let audioElCors = true;
     if (!info || typeof info !== "object") return;
 
     checkAdShield(info);
+
+    // A lost unmute (early command race or a dropped message) leaves the
+    // player reporting muted while the real video is confirmed. Re-assert the
+    // volume instead of leaving the user in silence.
+    if (
+      ytMainConfirmed &&
+      !adShieldMuted &&
+      info.muted === true &&
+      Date.now() - lastMuteHealAt > 1500
+    ) {
+      lastMuteHealAt = Date.now();
+      postYtCommand("unMute");
+      syncSpotifyVolumeToYt(true);
+    }
 
     if (typeof info.playerState === "number") {
       applyPlayerState(info.playerState);
@@ -6566,6 +6607,7 @@ let audioElCors = true;
           expireIn: Math.round(((s.expireAt || 0) - Date.now()) / 1000),
         })),
         trackMeta: (uri) => getTrackMetadata(uri),
+        play: (uri, opts) => playTrackUri(uri, opts),
         pickFirstListSong,
         preloads: () =>
           preloadEls.map((el) => ({
