@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.16.1";
+  const VERSION = "1.16.2";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -5637,7 +5637,7 @@ let audioElCors = true;
     if (!ms || !meta) return;
     try {
       const artwork = meta.cover
-        ? [{ src: meta.cover, sizes: "640x640", type: "image/jpeg" }]
+        ? [{ src: coverUrlFor(meta.cover), sizes: "640x640", type: "image/jpeg" }]
         : [];
       ms.metadata = new MediaMetadata({
         title: meta.name || "",
