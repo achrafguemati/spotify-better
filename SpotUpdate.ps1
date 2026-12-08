@@ -884,6 +884,29 @@ function Sync-MarketplaceRestoreFile {
     return $false
 }
 
+function Get-DevtoolsState {
+    $bnkPath = Join-Path $env:LOCALAPPDATA 'Spotify\offline.bnk'
+    if (-not (Test-Path $bnkPath)) {
+        return [ordered]@{ available = $false; enabled = $false }
+    }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($bnkPath)
+        $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+        $text = $latin1.GetString($bytes)
+        $first = $text.IndexOf('app-developer', [System.StringComparison]::Ordinal)
+        $second = $text.LastIndexOf('app-developer', [System.StringComparison]::Ordinal)
+        if ($first -lt 0 -or $second -lt 0) {
+            return [ordered]@{ available = $true; enabled = $false }
+        }
+        # Spicetify writes '2' (byte 50) over both developer flags in offline.bnk.
+        $enabled = ($bytes[$first + 14] -eq 50) -and ($bytes[$second + 15] -eq 50)
+        return [ordered]@{ available = $true; enabled = $enabled }
+    } catch {
+        Write-Log "Could not inspect offline.bnk: $($_.Exception.Message)" 'WARN'
+        return [ordered]@{ available = $false; enabled = $false }
+    }
+}
+
 function Get-PatchState {
     $configText = if (Test-Path $script:ConfigFile) { Read-Utf8Text -Path $script:ConfigFile } else { '' }
     $currSpotifyVer = if (Test-Path $script:SpotifyExe) {
@@ -914,6 +937,13 @@ function Get-PatchState {
     $extList = @($extsRaw -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $appList = @($appsRaw -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     $configNeedsFix = ($hasRestoreExt -and (-not ($extList -contains 'marketplace-restore.js'))) -or (-not ($appList -contains 'marketplace'))
+
+    # DevTools live in offline.bnk as two 'app-developer' flags. Spicetify flips
+    # them to '2'; always_enable_devtools makes Spicetify restore them on launch.
+    $alwaysDevtools = Get-IniValue -IniContent $configText -Section 'Setting' -Key 'always_enable_devtools'
+    $devtoolsConfigOk = ($alwaysDevtools -eq '1')
+    $devtools = Get-DevtoolsState
+    $devtoolsNeedsFix = (-not $devtoolsConfigOk) -or ($devtools.available -and (-not $devtools.enabled))
 
     # Marketplace counts as installed only when its files, the config entry and
     # the injected <script> tag all agree. A leftover extension.js on its own is
@@ -961,6 +991,10 @@ function Get-PatchState {
         xpuiSpaPresent = (Test-Path $xpuiSpa)
         backupExists = $backupExists
         configNeedsFix = $configNeedsFix
+        devtoolsAvailable = $devtools.available
+        devtoolsEnabled = $devtools.enabled
+        devtoolsConfigOk = $devtoolsConfigOk
+        devtoolsNeedsFix = $devtoolsNeedsFix
         marketplaceInstalledVersion = if ($mktInstalledVer) { $mktInstalledVer.ToString() } else { $null }
         marketplaceMissing = $mktMissing
         marketplaceRegistered = $mktRegistered
@@ -1019,7 +1053,7 @@ try {
     $mktNeedsUpdate = $mktNeedsDownload -or $mktNeedsRepair
 
     if ($CheckOnly -or $Report) {
-        $needsWork = ($cliNeedsUpgrade -or $mktNeedsUpdate -or $state.spotifyChanged -or (-not $state.xpuiPatched) -or (-not $state.backupExists) -or $state.configNeedsFix)
+        $needsWork = ($cliNeedsUpgrade -or $mktNeedsUpdate -or $state.spotifyChanged -or (-not $state.xpuiPatched) -or (-not $state.backupExists) -or $state.configNeedsFix -or $state.devtoolsNeedsFix)
 
         if ($Report) {
             $show = { param($v, $fallback) if ([string]::IsNullOrWhiteSpace([string]$v)) { $fallback } else { [string]$v } }
@@ -1052,6 +1086,7 @@ try {
             Write-Host ''
             Write-CheckLine $state.xpuiPatched 'Patch active' $(if ($state.xpuiPatched) { 'xpui injected' } else { 'Spotify is not patched' })
             Write-CheckLine (-not $state.configNeedsFix) 'Config correct' $(if ($state.configNeedsFix) { 'extensions/custom_apps need a fix' } else { 'marketplace + restore registered' })
+            Write-CheckLine ($state.devtoolsConfigOk -and (-not $state.devtoolsAvailable -or $state.devtoolsEnabled)) 'DevTools enabled' $(if (-not $state.devtoolsAvailable) { 'offline.bnk not found (launch Spotify once)' } elseif (-not $state.devtoolsConfigOk) { 'always_enable_devtools is off' } elseif (-not $state.devtoolsEnabled) { 'flags not patched in offline.bnk' } else { 'Ctrl+Shift+I opens the inspector' })
             if ($state.spotifyRunning) {
                 Write-CheckLine (-not $state.spotifyNeedsRestart) 'Spotify session' $(if ($state.spotifyNeedsRestart) { 'restart to load the current patch' } else { 'running the patched build' })
             } else {
@@ -1091,6 +1126,8 @@ try {
             xpuiPatched         = $state.xpuiPatched
             backupExists        = $state.backupExists
             configNeedsFix      = $state.configNeedsFix
+            devtoolsEnabled     = $state.devtoolsEnabled
+            devtoolsNeedsFix    = $state.devtoolsNeedsFix
             spotifyRunning      = $state.spotifyRunning
             spotifyNeedsRestart = $state.spotifyNeedsRestart
             needsRepairOrUpdate = $needsWork
@@ -1157,7 +1194,7 @@ try {
     }
 
     $needsBackupApply = $state.spotifyChanged -or (-not $state.backupExists) -or (-not $state.xpuiPatched)
-    $needsApplyOnly = (-not $needsBackupApply) -and ($cliNeedsUpgrade -or $mktNeedsDownload -or $mktNeedsRepair -or $state.configNeedsFix -or $restoreChanged -or $Force)
+    $needsApplyOnly = (-not $needsBackupApply) -and ($cliNeedsUpgrade -or $mktNeedsDownload -or $mktNeedsRepair -or $state.configNeedsFix -or $state.devtoolsNeedsFix -or $restoreChanged -or $Force)
 
     if (-not $needsBackupApply -and -not $needsApplyOnly) {
         $itemText = if ($mktInventory.present) { "$($mktInventory.itemCount) Marketplace items backed up" } else { 'no Marketplace item backup yet' }
@@ -1210,6 +1247,16 @@ try {
         }
     }
 
+    if ($state.devtoolsNeedsFix) {
+        if (-not $state.devtoolsConfigOk) {
+            Invoke-Spicetify -Arguments @('config', 'always_enable_devtools', '1')
+        }
+        if ($state.devtoolsAvailable -and (-not $state.devtoolsEnabled)) {
+            Write-Log "Enabling Spotify DevTools (Ctrl+Shift+I)..."
+            Invoke-Spicetify -Arguments @('enable-devtools', '-n')
+        }
+    }
+
     if ($needsBackupApply) {
         if ($state.xpuiSpaPresent) {
             if ($state.backupExists -and $state.spotifyChanged) {
@@ -1244,6 +1291,10 @@ try {
         Write-Log "Marketplace is not installed and repair-only mode skipped the download." 'WARN'
     } elseif (-not $postState.marketplaceActive) {
         throw "Verification failed: Marketplace is installed but Spotify is not loading it (config/injection/route mismatch)."
+    }
+
+    if ($postState.devtoolsAvailable -and (-not $postState.devtoolsEnabled)) {
+        Write-Log "DevTools are still disabled in offline.bnk; run 'spicetify enable-devtools' manually." 'WARN'
     }
 
     $postInventory = Get-MarketplaceInventory

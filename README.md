@@ -52,8 +52,13 @@ It downloads the two files into `%TEMP%\SpotifyBetter`, prints the **SHA-256** o
 | 7 | Verifies the patch and Marketplace are really active — refuses to report success otherwise |
 | 8 | Re-reads the live Marketplace item list whenever Spotify is closed, so your installed extensions stay backed up |
 | 9 | Restarts Spotify patched |
+| 10 | Enables Spotify's built-in DevTools (`Ctrl+Shift+I`) and keeps `always_enable_devtools` on |
 
 Everything is idempotent: running it twice in a row is safe and does nothing extra the second time.
+
+### DevTools
+
+The tool turns on Spotify's own inspector, so you can press **Ctrl+Shift+I** inside Spotify to open a full Chrome DevTools window (Elements, Console, Network, Sources). It sets `always_enable_devtools = 1` in Spicetify's config and patches the two developer flags in `offline.bnk`, so the shortcut keeps working after Spotify updates and re-patches.
 
 ---
 
