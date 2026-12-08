@@ -6,7 +6,7 @@
   if (window.__playUnavailableRegistered) return;
   window.__playUnavailableRegistered = true;
 
-  const VERSION = "1.16.2";
+  const VERSION = "1.17.0";
   const TRACK_URI_RE = /^spotify:track:([A-Za-z0-9]{22})$/;
   const STORAGE_LAST_SESSION = "pu:lastSession:v1";
   const CONTEXT_TRACKS_TTL = 10 * 60 * 1000;
@@ -3104,35 +3104,7 @@ let audioElCors = true;
       const rect = progBar.getBoundingClientRect();
       if (!rect.width) return;
       const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-      const targetSec = ratio * ytDuration;
-      seekLockUntil = Date.now() + 950;
-      ytCurrentTime = targetSec;
-      lastClockBaseSec = targetSec;
-      lastClockBaseAt = Date.now();
-      lastProgressAdvanceAt = Date.now();
-      updateProgressUi();
-      if (playbackMode === "audio" && audioEl && audioEl.src) {
-        if (audioStream && seekChunkedAudio(targetSec)) {
-          // Chunked engine restarts at the nearest cluster when needed.
-        } else {
-          try {
-            if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
-              audioEl.currentTime = Math.min(audioEl.duration, targetSec);
-            } else {
-              pendingStartSec = targetSec;
-            }
-          } catch {
-            pendingStartSec = targetSec;
-          }
-        }
-      } else if (!ytFrame && activeSession?.candidates?.length) {
-        pendingStartSec = targetSec;
-      } else if (ytReady) {
-        postYtCommand("seekTo", [targetSec, true]);
-      } else {
-        pendingStartSec = targetSec;
-      }
-      persistLastSession(true);
+      seekToSeconds(ratio * ytDuration);
     };
 
     progBar.addEventListener("pointerdown", (e) => {
@@ -3193,6 +3165,39 @@ let audioElCors = true;
       qNowBtn.innerHTML = ytPlaying ? ICON_PAUSE_SVG : ICON_PLAY_SVG;
       qNowBtn.setAttribute("aria-label", `${ytPlaying ? "Pause" : "Play"} ${activeSession?.meta?.name || "track"}`);
     }
+  }
+
+  function seekToSeconds(targetSec) {
+    const sec = Math.max(0, Number(targetSec) || 0);
+    seekLockUntil = Date.now() + 950;
+    ytCurrentTime = sec;
+    lastClockBaseSec = sec;
+    lastClockBaseAt = Date.now();
+    lastProgressAdvanceAt = Date.now();
+    updateProgressUi();
+    if (playbackMode === "audio" && audioEl && audioEl.src) {
+      if (audioStream && seekChunkedAudio(sec)) {
+        // Chunked engine restarts at the nearest cluster when needed.
+      } else {
+        try {
+          if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+            audioEl.currentTime = Math.min(audioEl.duration, sec);
+          } else {
+            pendingStartSec = sec;
+          }
+        } catch {
+          pendingStartSec = sec;
+        }
+      }
+    } else if (!ytFrame && activeSession?.candidates?.length) {
+      pendingStartSec = sec;
+    } else if (ytReady) {
+      postYtCommand("seekTo", [sec, true]);
+    } else {
+      pendingStartSec = sec;
+    }
+    persistLastSession(true);
+    syncMediaSessionPosition(true);
   }
 
   let _puDbPromise = null;
@@ -3468,6 +3473,9 @@ let audioElCors = true;
     progressTickTimer = setInterval(() => {
       if (!activeSession) return;
       const now = Date.now();
+      syncMediaSessionState();
+      syncMediaSessionPosition(false);
+      if (!pipBridge) attachPipBridge();
 
       if (playbackMode === "audio" && audioEl) {
         if (ytPlaying && !audioEl.paused && !isSeeking && now >= seekLockUntil) {
@@ -5632,6 +5640,9 @@ let audioElCors = true;
     })();
   }
 
+  let mediaSessionBound = false;
+  let lastMediaPosAt = 0;
+
   function syncMediaSession(meta) {
     const ms = navigator.mediaSession;
     if (!ms || !meta) return;
@@ -5645,13 +5656,258 @@ let audioElCors = true;
         album: meta.album || "",
         artwork,
       });
+      ensureMediaSessionHandlers();
+      syncMediaSessionState();
+      syncMediaSessionPosition(true);
     } catch {}
   }
 
-  function clearMediaSession() {
+  function syncMediaSessionState() {
+    const ms = navigator.mediaSession;
+    if (!ms) return;
     try {
-      if (navigator.mediaSession) navigator.mediaSession.metadata = null;
+      ms.playbackState = activeSession ? (ytPlaying ? "playing" : "paused") : "none";
     } catch {}
+  }
+
+  function syncMediaSessionPosition(force) {
+    const ms = navigator.mediaSession;
+    if (!ms?.setPositionState || !activeSession) return;
+    const now = Date.now();
+    if (!force && now - lastMediaPosAt < 900) return;
+    lastMediaPosAt = now;
+    try {
+      const duration = Number(ytDuration) || 0;
+      if (!(duration > 0)) return;
+      const position = Math.min(duration, Math.max(0, Number(ytCurrentTime) || 0));
+      ms.setPositionState({ duration, playbackRate: 1, position });
+    } catch {}
+  }
+
+  function ensureMediaSessionHandlers() {
+    const ms = navigator.mediaSession;
+    if (!ms || mediaSessionBound) return;
+    mediaSessionBound = true;
+    const bind = (action, handler) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {}
+    };
+    bind("play", () => {
+      if (activeSession && !ytPlaying) togglePlayPause();
+    });
+    bind("pause", () => {
+      if (activeSession && ytPlaying) togglePlayPause();
+    });
+    bind("previoustrack", () => {
+      if (activeSession) void stepContextTrack(-1);
+    });
+    bind("nexttrack", () => {
+      if (activeSession) void stepContextTrack(1);
+    });
+    bind("seekto", (details) => {
+      if (activeSession && Number.isFinite(details?.seekTime)) seekToSeconds(details.seekTime);
+    });
+    bind("seekbackward", (details) => {
+      if (activeSession) seekToSeconds(ytCurrentTime - (Number(details?.seekOffset) || 10));
+    });
+    bind("seekforward", (details) => {
+      if (activeSession) seekToSeconds(ytCurrentTime + (Number(details?.seekOffset) || 10));
+    });
+  }
+
+  function clearMediaSession() {
+    const ms = navigator.mediaSession;
+    try {
+      if (ms) {
+        ms.metadata = null;
+        ms.playbackState = "none";
+        for (const action of [
+          "play",
+          "pause",
+          "previoustrack",
+          "nexttrack",
+          "seekto",
+          "seekbackward",
+          "seekforward",
+        ]) {
+          try {
+            ms.setActionHandler(action, null);
+          } catch {}
+        }
+      }
+    } catch {}
+    mediaSessionBound = false;
+    lastMediaPosAt = 0;
+  }
+
+  // Spotify's miniplayer is a Document Picture-in-Picture window, and Wave
+  // Player's version renders Spotify's native player state, which never sees
+  // an unavailable track. While our session runs, mirror the real track into
+  // that window and route its transport controls to us. Every lookup is
+  // guarded: a different miniplayer simply disables the mirror.
+  let pipBridge = null;
+
+  function pipWindow() {
+    try {
+      return window.documentPictureInPicture?.window || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function attachPipBridge() {
+    const win = pipWindow();
+    if (!win) {
+      pipBridge = null;
+      return;
+    }
+    if (pipBridge?.win === win) return;
+    let doc;
+    try {
+      doc = win.document;
+    } catch {
+      return;
+    }
+    const byId = (id) => doc.getElementById(id);
+    const ttl = byId("ttl");
+    const sub = byId("sub");
+    const art = byId("art");
+    const bPlay = byId("bPlay");
+    if (!ttl || !sub || !bPlay) {
+      pipBridge = null;
+      return;
+    }
+    pipBridge = {
+      win,
+      doc,
+      ttl,
+      sub,
+      art,
+      xArt: byId("xArt"),
+      bPlay,
+      bar: byId("bar"),
+      track: byId("track"),
+      timer: null,
+      patched: false,
+      snapshot: null,
+    };
+    try {
+      doc.addEventListener(
+        "click",
+        (event) => {
+          if (!activeSession || !pipBridge?.patched) return;
+          const button = event.target?.closest?.("#bPlay, #bPrev, #bNext");
+          if (!button) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          if (button.id === "bPlay") togglePlayPause();
+          else if (button.id === "bPrev") void stepContextTrack(-1);
+          else void stepContextTrack(1);
+        },
+        true
+      );
+      doc.addEventListener(
+        "pointerdown",
+        (event) => {
+          if (!activeSession || !pipBridge?.patched) return;
+          const target = pipBridge.track || pipBridge.bar;
+          if (!target || !event.target?.closest?.("#bar")) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          const scrub = (ev) => {
+            const rect = target.getBoundingClientRect();
+            if (!rect.width || !ytDuration) return;
+            seekToSeconds(
+              Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width)) * ytDuration
+            );
+          };
+          scrub(event);
+          const onMove = (ev) => scrub(ev);
+          const onUp = () => {
+            win.removeEventListener("pointermove", onMove);
+            win.removeEventListener("pointerup", onUp);
+          };
+          win.addEventListener("pointermove", onMove);
+          win.addEventListener("pointerup", onUp);
+        },
+        true
+      );
+    } catch {}
+    pipBridge.timer = setInterval(syncPipBridge, 200);
+  }
+
+  function syncPipBridge() {
+    const bridge = pipBridge;
+    if (!bridge) return;
+    if (!pipWindow()) {
+      clearInterval(bridge.timer);
+      pipBridge = null;
+      return;
+    }
+    if (!activeSession) {
+      if (bridge.patched) restorePipBridge(bridge);
+      return;
+    }
+    const doc = bridge.doc;
+    if (!bridge.patched) {
+      bridge.snapshot = {
+        ttl: bridge.ttl.textContent,
+        sub: bridge.sub.textContent,
+        art: bridge.art?.getAttribute("src") || "",
+        xArt: bridge.xArt?.getAttribute("src") || "",
+        play: bridge.bPlay.innerHTML,
+        playTitle: bridge.bPlay.title,
+        fill: doc.getElementById("fill")?.style.transform || "",
+        tEl: doc.getElementById("tEl")?.textContent || "",
+        tRem: doc.getElementById("tRem")?.textContent || "",
+      };
+      bridge.patched = true;
+    }
+    const meta = activeSession.meta || {};
+    const title = meta.name || "";
+    if (bridge.ttl.textContent !== title) bridge.ttl.textContent = title;
+    const subText =
+      [(meta.artists || []).join(", "), meta.album].filter(Boolean).join(" — ") || "-";
+    if (bridge.sub.textContent !== subText) bridge.sub.textContent = subText;
+    const cover = coverUrlFor(meta.cover || "");
+    if (cover && bridge.art && bridge.art.getAttribute("src") !== cover) {
+      bridge.art.setAttribute("src", cover);
+      if (bridge.xArt) bridge.xArt.setAttribute("src", cover);
+    }
+    const duration = Number(ytDuration) || 0;
+    const position = Math.max(0, Math.min(duration || 0, Number(ytCurrentTime) || 0));
+    const fill = doc.getElementById("fill");
+    if (fill && duration > 0) {
+      fill.style.transform = `translateX(${((position / duration - 1) * 100).toFixed(3)}%)`;
+    }
+    const tEl = doc.getElementById("tEl");
+    const tRem = doc.getElementById("tRem");
+    if (tEl) tEl.textContent = formatSeconds(position);
+    if (tRem) tRem.textContent = `-${formatSeconds(Math.max(0, duration - position))}`;
+    bridge.bPlay.innerHTML = ytPlaying ? ICON_PAUSE_SVG : ICON_PLAY_SVG;
+    bridge.bPlay.title = bridge.bPlay.ariaLabel = ytPlaying ? "Pause" : "Play";
+  }
+
+  function restorePipBridge(bridge) {
+    try {
+      const snapshot = bridge.snapshot;
+      if (!snapshot) return;
+      bridge.ttl.textContent = snapshot.ttl;
+      bridge.sub.textContent = snapshot.sub;
+      if (bridge.art && snapshot.art) bridge.art.setAttribute("src", snapshot.art);
+      if (bridge.xArt && snapshot.xArt) bridge.xArt.setAttribute("src", snapshot.xArt);
+      bridge.bPlay.innerHTML = snapshot.play;
+      bridge.bPlay.title = bridge.bPlay.ariaLabel = snapshot.playTitle;
+      const doc = bridge.doc;
+      const fill = doc.getElementById("fill");
+      if (fill) fill.style.transform = snapshot.fill;
+      const tEl = doc.getElementById("tEl");
+      const tRem = doc.getElementById("tRem");
+      if (tEl) tEl.textContent = snapshot.tEl;
+      if (tRem) tRem.textContent = snapshot.tRem;
+    } catch {}
+    bridge.patched = false;
   }
 
   function updateSessionMetaInUi(meta) {
