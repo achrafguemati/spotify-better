@@ -8,14 +8,15 @@ Spotify replaces its own files when it updates, which wipes the Spicetify patch.
 
 ---
 
-## Two ways to run it
+## Three ways to run it
 
-Both do exactly the same thing. Pick whichever you prefer.
+All three install and re-patch Spicetify. Pick the lightest one that fits what you need.
 
 | | Method | Best for |
 |---|---|---|
-| **1** | **Default** — download the two files and run the `.cmd` | Most users |
-| **2** | **One-line** — `irm … \| iex` in PowerShell | Fastest; nothing to download by hand |
+| **1** | **Default** — download the two files and run the `.cmd` | Most users; full repair and Marketplace check |
+| **2** | **One-line** — `irm … \| iex` in PowerShell | Fastest start; nothing to download by hand |
+| **3** | **Quick batch** — download `SpicetifyQuick.bat` and run it | Just install or update Spicetify in one file |
 
 ### Method 1 — Default (download and run)
 
@@ -36,6 +37,21 @@ irm https://raw.githubusercontent.com/achrafguemati/spotify-better/main/bootstra
 It downloads the two files into `%TEMP%\SpotifyBetter`, prints the **SHA-256** of each one, and runs the tool cleanly without pausing or interactive prompts (works in both normal and elevated PowerShell windows).
 
 > **Security note:** `irm … | iex` executes remote code with your privileges. That is the same pattern malware droppers use, so antivirus may flag it. Only use it if you trust this repository — otherwise use **Method 1**.
+
+### Method 3 — Quick batch (install or update only)
+
+1. Download **`SpicetifyQuick.bat`**.
+2. Double-click it.
+
+It installs the Spicetify CLI from the latest official release if it is missing, updates it, re-applies the patch with `spicetify backup apply`, and opens Spotify. One file, no PowerShell window to keep track of, no Marketplace or extension syncing.
+
+For scripts and unattended runs, use:
+
+```
+SpicetifyQuick.bat --nopause
+```
+
+> `SpotifyBetter.cmd` is still the full tool: it verifies Marketplace, repairs your extensions and prints a health report. Use `SpicetifyQuick.bat` when you only want the fastest re-patch after a Spotify update.
 
 ---
 
